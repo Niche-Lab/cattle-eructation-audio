@@ -1,0 +1,109 @@
+# Every setting of the pipeline. Any script flag overrides the value here.
+
+data:
+  dataset: Niche-Squad/cattle-eructation-audio
+  revision: main
+  local_dir: null        # a folder with data/<file>.parquet, used instead of the Hub
+  cache: cache           # 16 kHz WAV of each window, written once by dataloader.py
+  label_sets:            # label set -> trial
+    SetRef: Trial24
+    Set24: Trial24
+    Set26: Trial26
+  infer_files: [Infer24, Infer26]
+  rate: 8000             # sample rate of the release audio (Hz)
+
+paths:
+  runs: runs
+  out: out
+
+folds:
+  count: 6
+  table:                 # animals of each fold
+    1: [c3204, c3227, c3228, c3243, c3277, 240N, 246N]
+    2: [c3224, c3226, c3232, c3246, c3250, 251N, 252N]
+    3: [c3205, c3207, c3210, c3251, c3264, 245N, 248N]
+    4: [c3201, c3218, c3225, c3238, c9999, 269N, 270N]
+    5: [c3217, c3234, c3240, c3271, c3282, 277N, 278N]
+    6: [c2K4, c3209, c3214, c3233, c3236, 243N, 244N]
+  search:                # dataloader.py --search-folds
+    restarts: 200
+    seed: 0
+    level_scale_db: 20.0
+  # Model_SetRef: Trial24 animals are re-split to balance SetRef eructations
+  balance_reference: true
+
+models:                  # detector -> label sets it learns
+  SetRef: [SetRef]
+  Set24: [Set24]
+  Set26: [Set26]
+  SetAll: [SetRef, Set24, Set26]
+
+sslam:
+  repo: ta012/SSLAM_pretrain
+  revision: af71a4b50473c14efdfaeeffc8636e37692576f7
+  rate: 16000
+  mel_bins: 128
+  mel_mean: -4.268
+  mel_std: 4.569
+  patch: 16
+  step_s: 0.16
+  width: 768
+  layers: 12
+
+train:
+  chunk_frames: 512      # 5.12 s
+  batch: 48
+  epochs: 30
+  lr: 5.0e-5
+  lr_min: 1.0e-6
+  warmup: 0.1
+  layer_decay: 0.65
+  weight_decay: 0.05
+  betas: [0.9, 0.95]
+  drop_path: 0.1
+  seed: 42
+  workers: 8
+
+detect:
+  onset: 0.50
+  offset: 0.40
+  min_length_s: 0.10
+  iou_min: 0.30
+  hop_s: 2.56            # chunk hop when predicting windows and recordings
+
+features:
+  frame_s: 0.160
+  hop_s: 0.040
+  window_s: 0.064
+  step_s: 0.016
+  clip_s: 6.0
+  quiet_percentile: 20
+  band_all: [20.0, 4001.0]
+  period_hz: [20.0, 120.0]   # autocorrelation lags of 8.3 to 50 ms
+  peak_min: 0.5
+  fft_padded: 4096
+  filter_order: 4
+  bands:
+    "20_160": [20.0, 160.0]
+    "160_320": [160.0, 320.0]
+    "320_640": [320.0, 640.0]
+    "640_1280": [640.0, 1280.0]
+    "1280_2560": [1280.0, 2560.0]
+    "2560_4000": [2560.0, 4001.0]
+
+validation:
+  alpha: 0.05
+  permutations: 8              # label-shift retrainings per detector
+  shuffles: 1000               # silhouette shuffles
+  seed_shuffles: 20261210
+  seed_background: 20261209
+  attention_examples:          # release ids, figure_7.py rows
+    - Set24-001092
+    - SetRef-000537
+    - Set26-002556
+    - Set26-000717
+
+figures:
+  feature_example: Set24-002251  # figure_4.py
+  feature_band: [320.0, 640.0]
+  recording_hours: 1.0           # length of one recording, figure_3.py
