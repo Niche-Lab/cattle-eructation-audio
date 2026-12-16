@@ -15,13 +15,9 @@ Before running:
     7  [[8.88, 11.12], [26.16, 26.8]]
     8                 [[9.76, 10.24]]
     The script reads these files without their audio. The one-hour recordings
-    are not part of the release; Recordings lists each of them, so that the
-    time recorded at each clock hour is known (time_realworld is the clock
-    time at the start of the recording):
-                     id    trial animal     sex      time_realworld  duration_s
-    0  Recording-000001  Trial24   c2K4  Heifer 2024-05-10 14:45:00     3600.07
-    1  Recording-000002  Trial24   c2K4  Heifer 2024-05-10 15:45:00     3600.07
-    2  Recording-000003  Trial24   c2K4  Heifer 2024-05-10 16:45:00     3600.07
+    are not part of the release, so the hours of an animal at a clock hour
+    are counted from the detections: each day on which the animal has a
+    detection at that clock hour is one hour.
 
 Goal:
     Draw the composition of the labels and the daily pattern of detections.
@@ -63,7 +59,6 @@ TRIALS = ["Trial24", "Trial26"]
 # what the script reads of an Infer file: everything that places a detection
 # on the clock, and not the audio, which takes gigabytes
 COLUMNS_DETECTION = ["id", "trial", "animal", "time_realworld", "event"]
-RECORDED_MIN_H = 1.0
 SECTIONS = ["06-10", "10-14", "14-18", "18-22", "22-02", "02-06"]
 HOUR_FIRST = 6
 HOURS_SECTION = 4
@@ -112,8 +107,7 @@ def main() -> None:
     )
     counts = count_burps(Release(config).events)
     detections = read_detections(config)
-    recordings = read_file(config, config["data"]["recordings_file"])
-    table_hour = average_hours(detections, recordings)
+    table_hour = average_hours(detections)
     apply_style()
     figure = draw_figure(counts, table_hour)
     paths = save_figure(figure, Path(config["paths"]["out"]) / "figures" / "figure_4")
@@ -178,23 +172,20 @@ def read_detections(config: dict) -> pd.DataFrame:
     return unpack_events(pd.concat(parts, ignore_index=True))
 
 
-def average_hours(detections: pd.DataFrame, recordings: pd.DataFrame) -> pd.DataFrame:
+def average_hours(detections: pd.DataFrame) -> pd.DataFrame:
     """
-    Average the detections per hour of recording over the animals of each trial.
+    Average the detections per hour over the animals of each trial.
 
     Arguments:
         detections: one row per detection with trial, animal and
             time_realworld (the clock time of its onset).
-        recordings: one row per recording, the rows of Recordings: trial,
-            animal, time_realworld (the clock time at its start) and
-            duration_s (its length).
 
     Returns:
         One row per trial and clock hour: animals, mean_per_h, sd_per_h and
-        se_per_h. The time of each recording is cut at the clock hours, a
-        recording without detection included; an animal counts at a clock
-        hour when its recordings cover at least RECORDED_MIN_H hours of it,
-        with its detections of that hour divided by those hours.
+        se_per_h. The hours of an animal at a clock hour are the days on
+        which the animal has a detection at that clock hour, one hour each,
+        and its detections of that clock hour are divided by those hours.
+        An hour of recording without a detection is therefore not counted.
 
     Example:
         >>> detections[["trial", "animal", "time_realworld"]].head(3)
@@ -202,67 +193,22 @@ def average_hours(detections: pd.DataFrame, recordings: pd.DataFrame) -> pd.Data
         0  Trial24   c2K4 2024-05-10 14:55:14.400
         1  Trial24   c2K4 2024-05-10 14:57:09.600
         2  Trial24   c2K4 2024-05-10 15:06:47.360
-        >>> recordings[["trial", "animal", "time_realworld", "duration_s"]].head(3)
-             trial animal      time_realworld  duration_s
-        0  Trial24   c2K4 2024-05-10 14:45:00     3600.07
-        1  Trial24   c2K4 2024-05-10 15:45:00     3600.07
-        2  Trial24   c2K4 2024-05-10 16:45:00     3600.07
-        >>> average_hours(detections, recordings).head(3).round(2)
+        >>> average_hours(detections).head(3).round(2)
              trial  hour  animals  mean_per_h  sd_per_h  se_per_h
-        0  Trial24     0       30       54.61     10.36      1.89
-        1  Trial24     1       30       47.40      9.88      1.80
-        2  Trial24     2       30       45.03     10.37      1.89
+        0  Trial24     0       30       54.66     10.25      1.87
+        1  Trial24     1       30       47.40      9.75      1.78
+        2  Trial24     2       30       44.94     10.56      1.93
     """
     keys = ["trial", "animal", "hour"]
-    recorded = spread_hours(recordings).groupby(keys)["recorded_s"].sum()
-    hours = detections["time_realworld"].dt.hour
-    counts = detections.assign(hour=hours).groupby(keys).size()
-    rates = pd.DataFrame({"recorded_s": recorded, "detections": counts}).fillna(0)
-    rates = rates.reset_index()
-    rates["rate_per_h"] = rates["detections"] / (rates["recorded_s"] / 3600)
-    kept = rates[rates["recorded_s"] / 3600 >= RECORDED_MIN_H]
-    table_hour = kept.groupby(["trial", "hour"])["rate_per_h"].agg(
+    clock = detections["time_realworld"]
+    rows = detections.assign(hour=clock.dt.hour, day=clock.dt.floor("D"))
+    rates = rows.groupby(keys).agg(detections=("day", "size"), hours=("day", "nunique"))
+    rates["rate_per_h"] = rates["detections"] / rates["hours"]
+    table_hour = rates.groupby(["trial", "hour"])["rate_per_h"].agg(
         animals="size", mean_per_h="mean", sd_per_h="std"
     )
     table_hour["se_per_h"] = table_hour["sd_per_h"] / np.sqrt(table_hour["animals"])
     return table_hour.reset_index()
-
-
-def spread_hours(recordings: pd.DataFrame) -> pd.DataFrame:
-    """
-    Cut each recording at the clock hours it crosses.
-
-    Arguments:
-        recordings: trial, animal, time_realworld (the clock time at the
-            start of the recording) and duration_s.
-
-    Returns:
-        One row per piece: trial, animal, hour, recorded_s. A recording
-        without a clock time gives no piece.
-
-    Example:
-        >>> recordings[["trial", "animal", "time_realworld", "duration_s"]].head(3)
-             trial animal      time_realworld  duration_s
-        0  Trial24   c2K4 2024-05-10 14:45:00     3600.07
-        1  Trial24   c2K4 2024-05-10 15:45:00     3600.07
-        2  Trial24   c2K4 2024-05-10 16:45:00     3600.07
-        >>> spread_hours(recordings).head(3)
-             trial animal  hour  recorded_s
-        0  Trial24   c2K4    14      900.00
-        1  Trial24   c2K4    15     2700.07
-        2  Trial24   c2K4    15      900.00
-    """
-    rows = []
-    for row in recordings.itertuples():
-        start = row.time_realworld
-        end = start + pd.Timedelta(seconds=row.duration_s)
-        while start < end:
-            stop = min(start.floor("h") + pd.Timedelta(hours=1), end)
-            rows.append(
-                (row.trial, row.animal, start.hour, (stop - start).total_seconds())
-            )
-            start = stop
-    return pd.DataFrame(rows, columns=["trial", "animal", "hour", "recorded_s"])
 
 
 def draw_figure(counts: dict, table_hour: pd.DataFrame) -> plt.Figure:
@@ -438,7 +384,7 @@ def draw_by_animal(
 
 def draw_hours(axis: plt.Axes, table: pd.DataFrame) -> None:
     """
-    Draw the mean detections per hour of recording at each clock hour.
+    Draw the mean detections per hour at each clock hour.
 
     Arguments:
         axis: the panel.
@@ -473,9 +419,7 @@ def draw_hours(axis: plt.Axes, table: pd.DataFrame) -> None:
     axis.grid(axis="y", color="#e6e6e6", linewidth=0.4)
     axis.set_axisbelow(True)
     axis.legend(loc="upper center", ncol=2)
-    axis.set_title(
-        f"Detections of {label_model('SetAll')} per hour of recording", loc="left"
-    )
+    axis.set_title(f"Detections of {label_model('SetAll')} per hour", loc="left")
 
 
 def write_totals(

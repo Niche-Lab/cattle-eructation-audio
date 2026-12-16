@@ -5,9 +5,8 @@ Before running:
     A checkpoint from train.py (checkpoints/best.pt) and your own WAV or FLAC
     files. The one-hour recordings of the two trials are not part of the
     release; Infer24 and Infer26 hold the windows cut around the detections
-    made on them, and Recordings lists the recordings. --clock is a CSV with
-    the clock time at the start of each sound file, named without its
-    extension:
+    made on them. --clock is a CSV with the clock time at the start of each
+    sound file, named without its extension:
       sound           time_start
     0   rec  2026-06-03 10:00:00
 
@@ -35,10 +34,8 @@ Outcome:
     0  {'bytes': b'fLaC...', 'path': 'Infer-000001.flac'}
     1  {'bytes': b'fLaC...', 'path': 'Infer-000002.flac'}
     2  {'bytes': b'fLaC...', 'path': 'Infer-000003.flac'}
-    With --recordings also one row per sound file in the columns of
-    Recordings (id, trial, animal, sex, time_realworld, duration_s) and sound,
-    the name of the file. With --places also one row per window with the
-    place of the window in its sound file: id, sound, start_s, end_s.
+    With --places also one row per window with the place of the window in its
+    sound file: id, sound, start_s, end_s.
 
 Example:
     $ python inference.py \
@@ -64,7 +61,6 @@ from scipy.signal import resample_poly
 
 from dataloader import (
     COLUMNS_INFER,
-    COLUMNS_RECORDING,
     load_config,
     pack_events,
 )
@@ -118,11 +114,6 @@ def parse_args() -> argparse.Namespace:
         help="windows around the detections, in the Infer24/Infer26 columns",
     )
     p.add_argument(
-        "--recordings", "-r", type=Path,
-        default=None,
-        help="optional table of the sound files, in the Recordings columns and sound",
-    )
-    p.add_argument(
         "--places", "-p", type=Path,
         default=None,
         help="optional table of the windows: id, sound, start_s, end_s",
@@ -170,16 +161,13 @@ def main() -> None:
     config = load_config(args.config)
     detector = load_detector(args.checkpoint, config, args.device)
     paths = list_recordings(args.audio)
-    rows, lengths = [], []
+    rows = []
     for path in paths:
-        found, duration_s = detect_windows(detector, path, config, args.device)
+        found, _ = detect_windows(detector, path, config, args.device)
         rows += found
-        lengths.append((path.stem, duration_s))
     windows = pd.DataFrame(rows, columns=COLUMNS_CUT)
     table = format_windows(windows, args)
     write_windows(table, args.out)
-    if args.recordings:
-        format_recordings(lengths, args).to_parquet(args.recordings, index=False)
     if args.places:
         list_places(windows, table).to_parquet(args.places, index=False)
     count = int(table["event"].str.len().sum())
@@ -540,39 +528,6 @@ def write_windows(table: pd.DataFrame, path_out: Path) -> None:
     clocks = cells["time_realworld"]
     cells["time_realworld"] = [None if pd.isna(clock) else clock for clock in clocks]
     pq.write_table(pa.Table.from_pydict(cells, schema=SCHEMA_INFER), path_out)
-
-
-def format_recordings(lengths: list, args: argparse.Namespace) -> pd.DataFrame:
-    """
-    Put the sound files in the columns of Recordings.
-
-    Arguments:
-        lengths: (sound file name, length in s) of each sound file.
-        args: the options (trial, animal, sex, clock).
-
-    Returns:
-        One row per sound file, numbered from 1, in the columns of
-        COLUMNS_RECORDING and sound, the name of the file. time_realworld is
-        the clock time at the start of the file when --clock gives it, else
-        null. figure_4.average_hours takes these rows as its recordings.
-
-    Example:
-        >>> format_recordings([("rec", 3600.0)], args)
-                         id trial animal sex time_realworld  duration_s sound
-        0  Recording-000001                             NaT      3600.0   rec
-    """
-    table = pd.DataFrame(lengths, columns=["sound", "duration_s"])
-    starts = pd.to_datetime(table["sound"].map(read_clock(args.clock)))
-    cells = {
-        "id": [f"Recording-{number:06d}" for number in range(1, len(table) + 1)],
-        "trial": args.trial,
-        "animal": args.animal,
-        "sex": args.sex,
-        "time_realworld": starts.dt.round("10ms"),
-        "duration_s": table["duration_s"].astype(float).round(2),
-        "sound": table["sound"],
-    }
-    return pd.DataFrame(cells)[[*COLUMNS_RECORDING, "sound"]]
 
 
 def list_places(windows: pd.DataFrame, table: pd.DataFrame) -> pd.DataFrame:

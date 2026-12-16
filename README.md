@@ -14,9 +14,8 @@ The release holds the reviewed windows and the windows around the detections, ea
 | Set26 | Trial26 | reviewed windows with the eructation labels of Trial26, and windows without eructation | 1,673 windows, 1,296 eructations, 12 animals |
 | Infer24 | Trial24 | windows around the detections of Model_SetAll on the one-hour recordings | 220,470 windows, 259,831 detections, 30 animals |
 | Infer26 | Trial26 | windows around the detections of Model_SetAll on the one-hour recordings | 63,037 windows, 69,869 detections, 12 animals |
-| Recordings | both | the one-hour recordings: start and length, no sound | 10,521 recordings, 42 animals |
 
-Each row of the first five files is one window with its sound.
+Each row of a file is one window with its sound.
 
 | Column | Type | Files | Meaning |
 |---|---|---|---|
@@ -24,12 +23,11 @@ Each row of the first five files is one window with its sound.
 | `trial` | text | all | `Trial24` or `Trial26`. |
 | `animal` | text | all | Tag of the animal. |
 | `sex` | text | all | `Heifer` or `Steer`. |
-| `time_realworld` | timestamp | all | Clock time at the start of the window; in Recordings, at the start of the recording. |
+| `time_realworld` | timestamp | all | Clock time at the start of the window. |
 | `type` | text | SetRef, Set24, Set26 | `window_burp` (reviewed window with eructation) or `window_background` (reviewed window without eructation). |
-| `event` | list of two numbers | all but Recordings | Onset and offset of each eructation or detection in the window, in seconds from the start of the window; empty in a window without eructation. |
+| `event` | list of two numbers | all | Onset and offset of each eructation or detection in the window, in seconds from the start of the window; empty in a window without eructation. |
 | `confidence_score` | list of numbers | Infer24, Infer26 | Score of each detection of `event`, in the same order: the highest probability of the detector at the 160 ms time steps of the detection, from 0.50 to 1. |
-| `audio` | FLAC bytes and path | all but Recordings | Sound of the window at 8 kHz, with the path `<id>.flac`. |
-| `duration_s` | number | Recordings | Length of the recording in seconds. |
+| `audio` | FLAC bytes and path | all | Sound of the window at 8 kHz, with the path `<id>.flac`. |
 
 Each of SetRef, Set24 and Set26 lists the eructations of its own label set.
 Eleven windows hold eructations of SetRef and of Set24: they are rows of SetRef and rows of Set24, with the same animal, `time_realworld` and sound, and each row lists the eructations of its file.
@@ -112,7 +110,7 @@ python evaluate.py --config config.yaml --runs runs/ --out out/ --steps scores,f
 
 Detect eructations in your own sound files (WAV or FLAC) with a trained detector.
 The output has the columns of Infer24 and Infer26: one row per window of 20 s around the detections, with its sound, and `event` in seconds from the start of the window.
-`--places` also writes where each window lies in its sound file (`id`, `sound`, `start_s`, `end_s`), `--recordings` writes one row per sound file in the columns of Recordings, and `--clock` takes a CSV with the clock time at the start of each sound file (`sound`, `time_start`), which fills `time_realworld`.
+`--places` also writes where each window lies in its sound file (`id`, `sound`, `start_s`, `end_s`), and `--clock` takes a CSV with the clock time at the start of each sound file (`sound`, `time_start`), which fills `time_realworld`.
 
 ```bash
 python inference.py --config config.yaml --checkpoint runs/SetAll/p0/f1/checkpoints/best.pt --audio my_audio/ --out detections.parquet

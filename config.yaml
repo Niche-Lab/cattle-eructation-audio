@@ -10,7 +10,6 @@ data:
     Set24: Trial24
     Set26: Trial26
   infer_files: [Infer24, Infer26]
-  recordings_file: Recordings   # the one-hour recordings: start and length, no sound
   rate: 8000             # sample rate of the release audio (Hz)
 
 paths:

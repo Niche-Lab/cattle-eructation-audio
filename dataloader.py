@@ -67,8 +67,6 @@ COLUMNS_LABEL = [*COLUMNS_HEAD, "type", "event", "audio"]
 # the columns of a file of detections (Infer24, Infer26), in order; their audio
 # takes gigabytes, so read these files with the columns you need and without it
 COLUMNS_INFER = [*COLUMNS_HEAD, "event", "confidence_score", "audio"]
-# the columns of Recordings, the table of the one-hour recordings, in order
-COLUMNS_RECORDING = [*COLUMNS_HEAD, "duration_s"]
 # the columns of a window row that hold one value per event of the window
 COLUMNS_EVENT = ["confidence_score"]
 # two rows of two label-set files with the same values here are one window
@@ -224,7 +222,7 @@ def read_file(config: dict, name: str, columns: list | None = None) -> pd.DataFr
 
     Arguments:
         config: the settings.
-        name: SetRef, Set24, Set26, Infer24, Infer26 or Recordings.
+        name: SetRef, Set24, Set26, Infer24 or Infer26.
         columns: the columns to read; None reads all. Name the columns of
             Infer24 and Infer26 and leave audio out: their sound takes
             gigabytes.

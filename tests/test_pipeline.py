@@ -216,7 +216,6 @@ def test_the_code_names_the_columns_of_the_release_files() -> None:
     """
     assert dataloader.COLUMNS_LABEL == COLUMNS_LABEL
     assert dataloader.COLUMNS_INFER == COLUMNS_INFER
-    assert dataloader.COLUMNS_RECORDING == [*COLUMNS_HEAD, "duration_s"]
 
 
 def test_an_eructation_has_the_label_set_of_its_file(tmp_path: Path) -> None:
@@ -499,57 +498,25 @@ def test_windows_are_written_with_the_types_of_the_infer_files(
     assert (len(empty), list(empty.columns)) == (0, COLUMNS_INFER)
 
 
-def test_recordings_of_inference_have_the_columns_of_recordings(
-    tmp_path: Path,
-) -> None:
+def test_figure_4_divides_the_detections_by_the_days_with_a_detection() -> None:
     """
-    The table of the sound files has the Recordings columns, the clock time and the name.
+    Each day on which an animal has a detection at a clock hour counts as one hour.
     """
-    path_clock = tmp_path / "clock.csv"
-    path_clock.write_text("sound,time_start\nrec_a,2026-06-03 10:00:00\n")
-    args = SimpleNamespace(trial="Trial26", animal="240N", sex="Steer")
-    args.clock = path_clock
-    table = inference.format_recordings([("rec_a", 3600.074), ("rec_b", 12.0)], args)
-    assert list(table.columns) == [*dataloader.COLUMNS_RECORDING, "sound"]
-    assert table["id"].tolist() == ["Recording-000001", "Recording-000002"]
-    assert table["duration_s"].tolist() == [3600.07, 12.0]
-    assert table["time_realworld"].iloc[0] == pd.Timestamp("2026-06-03 10:00:00")
-    assert pd.isna(table["time_realworld"].iloc[1])
-
-
-def test_figure_4_divides_the_detections_by_the_time_recorded() -> None:
-    """
-    A recording is cut at the clock hours, and an hour counts when it is recorded in full.
-    """
-    starts = ["2024-05-11 09:30:00", "2024-05-11 10:30:00", "2024-05-11 10:00:00"]
-    recordings = pd.DataFrame(
-        {
-            "trial": "Trial24",
-            "animal": ["c1", "c1", "c2"],
-            "time_realworld": pd.to_datetime(starts),
-            "duration_s": [3600.0, 3600.0, 3600.0],
-        }
-    )
-    pieces = figure_4.spread_hours(recordings)
-    assert pieces.groupby(["animal", "hour"])["recorded_s"].sum().to_dict() == {
-        ("c1", 9): 1800.0,
-        ("c1", 10): 3600.0,
-        ("c1", 11): 1800.0,
-        ("c2", 10): 3600.0,
-    }
-    clocks = ["09:45:00", "10:10:00", "10:20:00", "10:59:59", "11:05:00", "10:30:00"]
+    clocks = ["2024-05-11 10:10:00", "2024-05-11 10:20:00", "2024-05-11 10:59:59"]
+    clocks += ["2024-05-12 10:05:00", "2024-05-11 11:05:00", "2024-05-11 10:30:00"]
     detections = pd.DataFrame(
         {
             "trial": "Trial24",
             "animal": ["c1"] * 5 + ["c2"],
-            "time_realworld": pd.to_datetime([f"2024-05-11 {c}" for c in clocks]),
+            "time_realworld": pd.to_datetime(clocks),
         }
     )
-    table = figure_4.average_hours(detections, recordings)
+    table = figure_4.average_hours(detections)
     assert table[["trial", "hour", "animals"]].to_dict("records") == [
-        {"trial": "Trial24", "hour": 10, "animals": 2}
+        {"trial": "Trial24", "hour": 10, "animals": 2},
+        {"trial": "Trial24", "hour": 11, "animals": 1},
     ]
-    assert table["mean_per_h"].iloc[0] == 2.0
+    assert table["mean_per_h"].tolist() == [1.5, 1.0]
 
 
 def test_figure_4_reads_the_clock_time_of_a_detection_from_its_window(
