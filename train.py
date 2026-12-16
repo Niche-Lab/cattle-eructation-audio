@@ -18,7 +18,7 @@ Example:
         --label-set Set24 \
         --fold 1 \
         --out runs
-    train 2856 windows, validation 704 windows, test 1006 windows
+    train 2902 windows, validation 705 windows, test 1018 windows
 """
 
 import argparse
@@ -111,7 +111,7 @@ def main() -> None:
             --label-set SetAll \
             --fold 1 \
             --dry-run
-        train 4137 windows, validation 1054 windows, test 1006 windows
+        train 4200 windows, validation 1057 windows, test 1018 windows
     """
     args = parse_args()
     overrides = {"paths.runs": args.out, "data.local_dir": args.local_dir}
@@ -166,7 +166,7 @@ def move_labels(
 
     Example:
         >>> len(move_labels(data, "SetRef", 1, config))
-        314
+        322
     """
     from evaluate import shuffle_events
 
@@ -185,7 +185,7 @@ def show_loaders(data: DetectorData, fold: int) -> None:
 
     Example:
         >>> show_loaders(data, 1)
-        train: 2870 chunks or regions
+        train: 2907 chunks or regions
     """
     for part in ["train", "validation", "test"]:
         print(f"{part}: {len(data.list_parts(fold, part))} chunks or regions")
@@ -326,7 +326,7 @@ def predict_chunks(
 
     Example:
         >>> predict_chunks(detector, loader, "cuda")[0].shape
-        (3246, 32)
+        (3253, 32)
     """
     detector.eval()
     parts = []

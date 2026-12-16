@@ -50,6 +50,11 @@ sslam:
   width: 768
   layers: 12
 
+weights:                 # Model_SetAll, the default detector of api.py
+  repo: Niche-Squad/cattle-eructation-detector
+  file: model_SetAll_fold1.pt
+  revision: main
+
 train:
   chunk_frames: 512      # 5.12 s
   batch: 48
@@ -69,7 +74,7 @@ detect:
   offset: 0.40
   min_length_s: 0.10
   iou_min: 0.30
-  hop_s: 2.56            # chunk hop when predicting windows and recordings
+  hop_s: 2.56            # chunk hop when predicting windows and sound files
 
 features:
   frame_s: 0.160
@@ -97,13 +102,34 @@ validation:
   shuffles: 1000               # silhouette shuffles
   seed_shuffles: 20261210
   seed_background: 20261209
-  attention_examples:          # release ids, figure_7.py rows
-    - Set24-001092
-    - SetRef-000537
-    - Set26-002556
-    - Set26-000717
+  attention_examples:          # release ids, figure_8.py rows
+    - Set24-001099
+    - SetRef-000551
+    - Set26-002566
+    - Set26-000721
 
 figures:
-  feature_example: Set24-002251  # figure_4.py
+  # figure_3.py panels: an eructation is named by its animal and the clock time
+  # of its onset (time_realworld); segments are in s from the onset
+  type_examples:
+    - type: Both segments
+      animal: c3218
+      time_realworld: "2024-05-11 04:18:34.24"
+      segments:
+        First segment: [0.03, 0.80]
+        Second segment: [1.54, 1.67]
+    - type: First segment alone
+      animal: 269N
+      time_realworld: "2026-07-05 18:47:31.60"
+      segments:
+        First segment: [0.14, 0.36]
+    - type: Second segment alone
+      animal: c3217
+      time_realworld: "2024-05-13 07:07:35.64"
+      segments:
+        Second segment: [0.50, 0.60]
+  type_span_s: 3.0               # stretch of sound of each figure_3.py panel
+  feature_example: Set24-002272  # figure_5.py
   feature_band: [320.0, 640.0]
-  recording_hours: 1.0           # length of one recording, figure_3.py
+  # length of one of the one-hour recordings, which are not released (figure_4.py)
+  recording_hours: 1.0

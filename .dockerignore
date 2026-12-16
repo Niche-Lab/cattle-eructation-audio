@@ -1,0 +1,14 @@
+.git
+.venv
+.pytest_cache
+.ruff_cache
+__pycache__
+_archived
+cache
+runs
+out
+tests
+*.wav
+*.flac
+*.parquet
+*.pt

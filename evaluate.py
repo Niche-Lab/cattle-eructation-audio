@@ -95,7 +95,7 @@ def main() -> None:
     Example:
         $ python evaluate.py \
             --steps features
-        window null: 4821 eructations, 54 tests
+        window null: 4892 eructations, 54 tests
     """
     args = parse_args()
     overrides = {"data.local_dir": args.local_dir, "data.cache": args.cache}
@@ -832,7 +832,7 @@ def shuffle_events(
 
     Example:
         >>> len(shuffle_events(events, windows, gaps, np.random.default_rng(1)))
-        314
+        322
     """
     durations = windows.set_index("uri")["duration_s"]
     taken = {
@@ -1028,7 +1028,7 @@ def embed_spans(
 
     Example:
         >>> embed_spans(Path("runs/SetAll/p0"), spans, release, config, "cuda").shape
-        (14463, 768)
+        (14676, 768)
     """
     import soundfile as sf
     import torch
@@ -1137,7 +1137,7 @@ def project_vectors(vectors: np.ndarray) -> tuple:
 
     Example:
         >>> project_vectors(vectors)[0].shape
-        (4821, 2)
+        (4892, 2)
     """
     centered = vectors - vectors.mean(axis=0)
     _, values, directions = np.linalg.svd(centered, full_matrices=False)

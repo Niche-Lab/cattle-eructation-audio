@@ -3,6 +3,20 @@ Load the Hugging Face release, assign folds, and feed the detector.
 
 Before running:
     The release is on the Hub (config.yaml data.dataset) or in data.local_dir.
+    A label-set file (SetRef, Set24, Set26) holds window rows and eructation
+    rows (trial, sex, time_realworld and confidence_score are left out below):
+                  id animal          type         window           event  \
+    0  SetRef-000001   c2K4   window_burp  SetRef-000001    [0.0, 20.04]
+    1  SetRef-000002   c2K4  burp_labeled  SetRef-000001  [10.85, 12.86]
+    2  SetRef-000003   c2K4   window_burp  SetRef-000003    [0.0, 20.79]
+                       audio
+    0  {'bytes': b'fLaC...'}
+    1                   None
+    2  {'bytes': b'fLaC...'}
+    A window names itself in window, its event is [0, its length in s] and it
+    carries its sound. An eructation names the window that holds it, a row of
+    its own file or of another label-set file, and its event is its onset and
+    offset in s from the start of that window.
 
 Goal:
     Cache every window at 16 kHz and print or search the folds by animal.
@@ -14,7 +28,7 @@ Example:
     $ python dataloader.py \
         --config config.yaml \
         --prepare
-    6197 windows, 4821 eructations
+    6275 windows, 4892 eructations
 """
 
 import argparse
@@ -35,10 +49,14 @@ from torch.utils.data import DataLoader
 TYPE_WINDOW_BURP = "window_burp"
 TYPE_WINDOW_BACKGROUND = "window_background"
 TYPE_BURP = "burp_labeled"
+TYPE_DETECTION = "burp_inference"
 TYPES_WINDOW = [TYPE_WINDOW_BURP, TYPE_WINDOW_BACKGROUND]
 KIND_HELD = "held"
-COLUMNS_RELEASE = ["id", "trial", "animal", "sex", "recording", "time_realworld"]
-COLUMNS_RELEASE += ["type", "event"]
+# the columns of every release file, in order; the label-set files add audio
+COLUMNS_RELEASE = ["id", "trial", "animal", "sex", "time_realworld", "type"]
+COLUMNS_RELEASE += ["window", "event", "confidence_score"]
+# what the pipeline reads of a label-set file, beside its audio
+COLUMNS_LABEL = [name for name in COLUMNS_RELEASE if name != "confidence_score"]
 RATE_RELEASE = 8000
 FLOOR_LEVEL = 1e-10
 # the fold search evens these totals per trial; the last two give the mean level
@@ -95,7 +113,7 @@ def main() -> None:
     Example:
         $ python dataloader.py \
             --config config.yaml
-        6197 windows, 4821 eructations
+        6275 windows, 4892 eructations
         fold 1: c3204 c3227 c3228 c3243 c3277 | 240N 246N
     """
     args = parse_args()
@@ -220,10 +238,11 @@ class Release:
     """
     The reviewed windows and the labeled eructations of the release.
 
-    Make it with `Release(config)`. `windows` and `events` are tables with
-    `start` and `end` in seconds of the recording; `events` also has its window
-    and `start_s`, `end_s` inside it. `audio(id)` decodes a window at 8 kHz and
-    `path_wav(id)` is its 16 kHz copy, written by `prepare`.
+    Make it with `Release(config)`. `windows` has one row per window with its
+    `duration_s`; `events` has one row per eructation with `window`, the id of
+    the window that holds it, and `start_s`, `end_s` in seconds from the start
+    of that window. `audio(id)` decodes a window at 8 kHz and `path_wav(id)` is
+    its 16 kHz copy, written by `prepare`.
     """
 
     def __init__(self, config: dict) -> None:
@@ -237,20 +256,18 @@ class Release:
         Every row of the three label-set files, without audio.
 
         Returns:
-            The release columns with file, start and end.
+            The columns of COLUMNS_LABEL with file, and start_s and end_s in
+            place of event.
 
         Example:
             >>> release.rows["file"].unique().tolist()
             ['SetRef', 'Set24', 'Set26']
         """
         parts = [
-            read_file(self.config, name, COLUMNS_RELEASE).assign(file=name)
+            read_file(self.config, name, COLUMNS_LABEL).assign(file=name)
             for name in self.sets
         ]
-        rows = pd.concat(parts, ignore_index=True)
-        rows["start"] = rows["event"].str[0].astype(float)
-        rows["end"] = rows["event"].str[1].astype(float)
-        return rows.drop(columns="event")
+        return unpack_events(pd.concat(parts, ignore_index=True))
 
     @cached_property
     def windows(self) -> pd.DataFrame:
@@ -262,13 +279,14 @@ class Release:
 
         Example:
             >>> len(release.windows)
-            6197
+            6275
         """
         rows = self.rows[self.rows["type"].isin(TYPES_WINDOW)].copy()
         is_burp = rows["type"] == TYPE_WINDOW_BURP
         rows["kind_source"] = np.where(is_burp, "with", "without")
-        rows["duration_s"] = rows["end"] - rows["start"]
-        return rows.reset_index(drop=True)
+        rows["duration_s"] = rows["end_s"] - rows["start_s"]
+        columns = ["window", "start_s", "end_s"]
+        return rows.drop(columns=columns).reset_index(drop=True)
 
     @cached_property
     def events(self) -> pd.DataFrame:
@@ -276,11 +294,11 @@ class Release:
         The labeled eructations with label_set and their window.
 
         Returns:
-            One row per eructation.
+            One row per eructation; its window may be a row of another file.
 
         Example:
             >>> release.events["label_set"].value_counts()["SetRef"]
-            314
+            322
         """
         rows = self.rows[self.rows["type"] == TYPE_BURP]
         return join_events(rows.rename(columns={"file": "label_set"}), self.windows)
@@ -295,7 +313,7 @@ class Release:
 
         Example:
             >>> len(release.sounds)
-            6197
+            6275
         """
         parts = [read_file(self.config, name, ["id", "audio"]) for name in self.sets]
         table = pd.concat(parts, ignore_index=True).dropna(subset=["audio"])
@@ -313,7 +331,7 @@ class Release:
 
         Example:
             >>> release.audio("SetRef-000001").shape
-            (160400,)
+            (160340,)
         """
         return decode_sound(self.sounds[window])
 
@@ -345,7 +363,7 @@ class Release:
 
         Example:
             >>> release.prepare(8)
-            6197
+            6275
         """
         todo = [w for w in self.windows["id"] if not self.path_wav(w).exists()]
         if todo:
@@ -368,7 +386,7 @@ class Release:
 
         Example:
             >>> release.measure_levels(8).iloc[0].round(1)
-            -50.4
+            -59.0
         """
         sounds = [self.sounds[w] for w in self.windows["id"]]
         with Pool(workers) as pool:
@@ -427,41 +445,118 @@ def measure_level(sound: dict) -> float:
 
     Example:
         >>> round(measure_level(sound), 1)
-        -50.4
+        -59.0
     """
     power = (decode_sound(sound, None).astype(float) ** 2).mean()
     return float(10 * np.log10(power + FLOOR_LEVEL))
 
 
-def join_events(events: pd.DataFrame, windows: pd.DataFrame) -> pd.DataFrame:
+def unpack_events(rows: pd.DataFrame) -> pd.DataFrame:
     """
-    Give each eructation the window of its recording that holds its middle.
+    Split the event column of release rows into start_s and end_s.
 
     Arguments:
-        events: eructations with id, recording, start, end (s in the recording).
-        windows: windows with id, recording, start, end.
+        rows: release rows with event, [onset, offset] in s.
 
     Returns:
-        The events with window, start_s and end_s (s in the window); an event
-        outside every window is dropped.
+        The rows with start_s and end_s in place of event.
 
     Example:
-        >>> join_events(events, windows)[["window", "start_s"]].head(1)
-                  window  start_s
-        0  SetRef-000001     3.74
+        >>> rows[["id", "window", "event"]].head(3)
+                      id         window           event
+        0  SetRef-000001  SetRef-000001    [0.0, 20.04]
+        1  SetRef-000002  SetRef-000001  [10.85, 12.86]
+        2  SetRef-000003  SetRef-000003    [0.0, 20.79]
+        >>> unpack_events(rows)[["id", "window", "start_s", "end_s"]].head(3)
+                      id         window  start_s  end_s
+        0  SetRef-000001  SetRef-000001     0.00  20.04
+        1  SetRef-000002  SetRef-000001    10.85  12.86
+        2  SetRef-000003  SetRef-000003     0.00  20.79
     """
-    renamed = {"id": "window", "start": "start_window", "end": "end_window"}
-    spans = windows[["id", "recording", "start", "end"]].rename(columns=renamed)
-    middles = (events["start"] + events["end"]) / 2
-    pairs = events.assign(middle=middles).merge(spans, on="recording")
-    is_inside = (pairs["middle"] >= pairs["start_window"]) & (
-        pairs["middle"] < pairs["end_window"]
-    )
-    pairs = pairs[is_inside].drop_duplicates("id")
-    pairs["start_s"] = pairs["start"] - pairs["start_window"]
-    pairs["end_s"] = pairs["end"] - pairs["start_window"]
-    columns = ["middle", "start_window", "end_window"]
-    return pairs.drop(columns=columns).reset_index(drop=True)
+    starts = rows["event"].str[0].astype(float)
+    ends = rows["event"].str[1].astype(float)
+    return rows.drop(columns="event").assign(start_s=starts, end_s=ends)
+
+
+def join_events(events: pd.DataFrame, windows: pd.DataFrame) -> pd.DataFrame:
+    """
+    Join each eructation to its window: the window row whose id it names.
+
+    Arguments:
+        events: eructations with window (the id of the reviewed window that
+            holds it) and start_s, end_s (s from the start of that window).
+        windows: windows with id, of every file read; the window of an
+            eructation may be a row of another file than the eructation.
+
+    Returns:
+        The events whose window is among the windows; an eructation that names
+        a window outside them is dropped, because its sound is not there.
+
+    Example:
+        >>> events[["id", "window", "start_s", "end_s"]].tail(3)
+                      id         window  start_s  end_s
+        2  Set24-000004   Set24-000003    12.03  12.94
+        3  Set24-000005  SetRef-000023     1.34   2.40
+        4  Set24-000007   Set24-000006    13.86  16.15
+        >>> windows[["id", "file", "duration_s"]].head(3)
+                      id    file  duration_s
+        0  SetRef-000001  SetRef       20.04
+        1  SetRef-000003  SetRef       20.79
+        2  SetRef-000005  SetRef       40.54
+        >>> join_events(events, windows)["window"].tail(3).tolist()
+        ['Set24-000003', 'SetRef-000023', 'Set24-000006']
+    """
+    is_held = events["window"].isin(windows["id"])
+    return events[is_held].reset_index(drop=True)
+
+
+def place_detections(sounds: list, starts: list, ends: list) -> dict:
+    """
+    Write the window and event cells of detection rows (type burp_inference).
+
+    Arguments:
+        sounds: name of the sound file of each detection.
+        starts: onset of each detection (s from the start of its sound file).
+        ends: offset of each detection (s from the start of its sound file).
+
+    Returns:
+        {"window": the sound file names, "event": [onset, offset] rounded to
+        10 ms}. This function and locate_detections are the only code that
+        knows where a detection row keeps its place.
+
+    Example:
+        >>> place_detections(["rec"], [258.081], [258.562])
+        {'window': ['rec'], 'event': [[258.08, 258.56]]}
+    """
+    events = [[round(a, 2), round(b, 2)] for a, b in zip(starts, ends)]
+    return {"window": list(sounds), "event": events}
+
+
+def locate_detections(table: pd.DataFrame) -> pd.DataFrame:
+    """
+    Read the place of detection rows: the sound file and the seconds in it.
+
+    Arguments:
+        table: detection rows with window and event.
+
+    Returns:
+        sound (name of the sound file), start_s and end_s (s from the start of
+        that file), on the index of the table.
+
+    Example:
+        >>> table[["id", "window", "event"]].head(3)
+                       id                  window               event
+        0  Infer24-000001  t1-c2K4-r1-240510-1445     [614.4, 615.04]
+        1  Infer24-000002  t1-c2K4-r1-240510-1445     [729.6, 730.24]
+        2  Infer24-000003  t1-c2K4-r1-240510-1445  [1307.36, 1307.84]
+        >>> locate_detections(table).head(3)
+                            sound  start_s    end_s
+        0  t1-c2K4-r1-240510-1445   614.40   615.04
+        1  t1-c2K4-r1-240510-1445   729.60   730.24
+        2  t1-c2K4-r1-240510-1445  1307.36  1307.84
+    """
+    places = unpack_events(table[["window", "event"]])
+    return places.rename(columns={"window": "sound"})
 
 
 def read_folds(config: dict) -> dict:
@@ -538,7 +633,7 @@ def build_tables(release: Release, model: str, config: dict) -> dict:
 
     Example:
         >>> build_tables(release, "Set26", config)["windows"]["kind"].value_counts()["with"]
-        1199
+        1204
     """
     sets = config["models"][model]
     windows = release.windows.copy()
@@ -583,7 +678,7 @@ def split_folds(windows: pd.DataFrame, fold: int, count: int) -> dict:
 
     Example:
         >>> len(split_folds(windows, 1, 6)["test"])
-        1006
+        1018
     """
     fold_validation = fold % count + 1
     is_input = windows["kind"].isin(["with", "without"])
@@ -610,7 +705,7 @@ def list_regions(windows: pd.DataFrame, gaps: pd.DataFrame) -> pd.DataFrame:
     Example:
         >>> list_regions(windows, gaps[:0]).head(1)
                      uri       path_wav  start_s  end_s
-        0  SetRef-000001  cache/...wav      0.0  20.05
+        0  SetRef-000001  cache/...wav      0.0  20.04
     """
     gaps_by_uri = {
         uri: sorted(zip(rows["start_s"], rows["end_s"]))
@@ -640,7 +735,7 @@ def group_events(events: pd.DataFrame) -> dict:
 
     Example:
         >>> group_events(events)["SetRef-000001"]
-        array([[3.74, 5.21]])
+        array([[10.85, 12.86]])
     """
     return {
         uri: rows[["start_s", "end_s"]].to_numpy(dtype=float)
@@ -691,7 +786,7 @@ def list_chunks(regions: pd.DataFrame, chunk_s: float, hop_s: float) -> pd.DataF
 
     Example:
         >>> list_chunks(regions.head(1), 5.12, 2.56)["start_s"].round(2).tolist()
-        [0.0, 2.56, 5.12, 7.68, 10.24, 12.8, 15.36, 17.92]
+        [0.0, 2.56, 5.12, 7.68, 10.24, 12.8, 15.36]
     """
     chunks = []
     for region in regions.itertuples():
@@ -739,7 +834,7 @@ class DetectorData:
 
         Example:
             >>> {k: len(v) for k, v in data.split(1).items()}["test"]
-            1006
+            1018
         """
         return split_folds(self.windows, fold, self.config["folds"]["count"])
 
@@ -823,7 +918,7 @@ def count_animals(
 
     Example:
         >>> count_animals(windows, events, levels)["events"].sum()
-        4821
+        4892
     """
     is_with = windows["kind_source"] == "with"
     counts = windows["id"].map(events.groupby("window").size()).fillna(0)
@@ -882,7 +977,7 @@ def search_split(
     rng: np.random.Generator,
 ) -> np.ndarray:
     """
-    Split rows into equal groups with even sums, by restarts of pairwise swaps.
+    Split rows into groups with even sums, by restarts of pairwise swaps.
 
     Arguments:
         values: animals by MEASURES.
@@ -892,15 +987,16 @@ def search_split(
         rng: random generator.
 
     Returns:
-        The group (0 to count - 1) of each row.
+        The group (0 to count - 1) of each row; the sizes of the groups differ
+        by one at most.
 
     Example:
         >>> search_split(np.ones((12, 7)), 6, 2, 20.0, np.random.default_rng(0)).shape
         (12,)
     """
-    if len(values) % count:
-        raise ValueError(f"{len(values)} animals do not fill {count} even folds")
-    start = np.repeat(np.arange(count), len(values) // count)
+    if len(values) < count:
+        raise ValueError(f"{len(values)} animals do not fill {count} folds")
+    start = np.sort(np.arange(len(values)) % count)
     pairs = list(itertools.combinations(range(len(values)), 2))
     best, score_best = start, np.inf
     for _ in range(restarts):

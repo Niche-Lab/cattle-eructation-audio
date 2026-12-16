@@ -1,15 +1,27 @@
 """
-Run a trained detector over whole recordings and write its detections.
+Run a trained detector over whole sound files and write its detections.
 
 Before running:
-    A checkpoint from train.py (checkpoints/best.pt) and WAV or FLAC recordings.
+    A checkpoint from train.py (checkpoints/best.pt) and your own WAV or FLAC
+    files. The one-hour recordings of the two trials are not part of the
+    release; Infer24 and Infer26 hold the detections made on them.
 
 Goal:
     One row per detection in the columns of Infer24 and Infer26.
 
 Outcome:
-    --out: id, trial, animal, sex, recording, time_realworld, type, event,
-    confidence_score; with --recordings also one row per recording.
+    --out, the columns of the release without audio; window names the sound
+    file and event is in s from the start of that file:
+                 id trial animal sex time_realworld            type window  \
+    0  Infer-000001                             NaT  burp_inference    rec
+    1  Infer-000002                             NaT  burp_inference    rec
+    2  Infer-000003                             NaT  burp_inference    rec
+                  event  confidence_score
+    0  [258.08, 258.56]            0.7377
+    1  [447.04, 447.68]            0.9597
+    2   [544.8, 545.28]            0.6769
+    With --recordings also one row per sound file: window, duration_s,
+    detections.
 
 Example:
     $ python inference.py \
@@ -29,7 +41,7 @@ import soundfile as sf
 import torch
 import torchaudio
 
-from dataloader import load_config
+from dataloader import COLUMNS_RELEASE, TYPE_DETECTION, load_config, place_detections
 from evaluate import detect_events
 from model import FrameDetector, compute_mel
 
@@ -52,7 +64,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--audio", "-a", type=Path,
         required=True,
-        help="a WAV or FLAC recording, or a folder of them",
+        help="a WAV or FLAC file, or a folder of them",
     )
     p.add_argument(
         "--out", "-o", type=Path,
@@ -62,12 +74,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--recordings", "-r", type=Path,
         default=None,
-        help="optional table of recordings: recording, duration_s, detections",
+        help="optional table of the sound files: window, duration_s, detections",
     )
     p.add_argument(
         "--clock", "-t", type=Path,
         default=None,
-        help="optional CSV with recording and time_start, for time_realworld",
+        help="optional CSV with window (a sound file name) and time_start",
     )
     p.add_argument(
         "--trial", "-g", type=str,
@@ -95,7 +107,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     """
-    Detect eructations in every recording and write the tables.
+    Detect eructations in every sound file and write the tables.
 
     Example:
         $ python inference.py \
@@ -122,7 +134,7 @@ def main() -> None:
     args.out.parent.mkdir(parents=True, exist_ok=True)
     table.to_parquet(args.out, index=False)
     if args.recordings:
-        columns = ["recording", "duration_s", "detections"]
+        columns = ["window", "duration_s", "detections"]
         pd.DataFrame(recordings, columns=columns).to_parquet(
             args.recordings, index=False
         )
@@ -153,10 +165,10 @@ def load_detector(path_checkpoint: Path, config: dict, device: str) -> FrameDete
 
 def list_recordings(path_audio: Path) -> list:
     """
-    List the recordings of a file or a folder.
+    List the sound files of a file or a folder.
 
     Arguments:
-        path_audio: a recording or a folder.
+        path_audio: a sound file or a folder.
 
     Returns:
         Sorted paths of WAV and FLAC files.
@@ -176,11 +188,11 @@ def predict_recording(
     detector: FrameDetector, path_audio: Path, config: dict, device: str
 ) -> tuple:
     """
-    Give the probability of each 160 ms step of one recording.
+    Give the probability of each 160 ms step of one sound file.
 
     Arguments:
         detector: the trained detector.
-        path_audio: the recording.
+        path_audio: the sound file, or its bytes in a file object.
         config: the settings.
         device: torch device.
 
@@ -233,39 +245,38 @@ def format_detections(rows: list, args: argparse.Namespace) -> pd.DataFrame:
     Put the detections in the columns of the Infer files.
 
     Arguments:
-        rows: (recording, start_s, end_s, score) per detection.
+        rows: (sound file name, start_s, end_s, score) per detection, with
+            start_s and end_s in s from the start of the sound file.
         args: the options (trial, animal, sex, clock).
 
     Returns:
-        One row per detection, numbered from 1.
+        One row per detection, numbered from 1, in the columns of
+        COLUMNS_RELEASE; dataloader.place_detections fills window and event.
+        time_realworld is the clock time at the start of the detection when
+        --clock gives the start of its sound file, else null.
 
     Example:
-        >>> format_detections([("rec", 1.0, 1.6, 0.97)], args)["event"].iloc[0]
-        [1.0, 1.6]
+        >>> format_detections([("rec", 1.0, 1.6, 0.97)], args).iloc[0].tolist()[4:]
+        [NaT, 'burp_inference', 'rec', [1.0, 1.6], 0.97]
     """
-    table = pd.DataFrame(rows, columns=["recording", "start_s", "end_s", "score"])
+    table = pd.DataFrame(rows, columns=["sound", "start_s", "end_s", "score"])
     starts = pd.Series(pd.NaT, index=table.index, dtype="datetime64[ns]")
     if args.clock:
         clock = pd.read_csv(args.clock, parse_dates=["time_start"])
-        mapping = dict(zip(clock["recording"], clock["time_start"]))
-        starts = table["recording"].map(mapping)
+        mapping = dict(zip(clock["window"], clock["time_start"]))
+        starts = table["sound"].map(mapping)
     offsets = pd.to_timedelta(table["start_s"], unit="s")
-    return pd.DataFrame(
-        {
-            "id": [f"Infer-{n:06d}" for n in range(1, len(table) + 1)],
-            "trial": args.trial,
-            "animal": args.animal,
-            "sex": args.sex,
-            "recording": table["recording"],
-            "time_realworld": (starts + offsets).dt.round("10ms"),
-            "type": "burp_inference",
-            "event": [
-                [round(a, 2), round(b, 2)]
-                for a, b in zip(table["start_s"], table["end_s"])
-            ],
-            "confidence_score": table["score"].astype("float64").round(4),
-        }
-    )
+    cells = {
+        "id": [f"Infer-{n:06d}" for n in range(1, len(table) + 1)],
+        "trial": args.trial,
+        "animal": args.animal,
+        "sex": args.sex,
+        "time_realworld": (starts + offsets).dt.round("10ms"),
+        "type": TYPE_DETECTION,
+        "confidence_score": table["score"].astype("float64").round(4),
+    }
+    cells |= place_detections(table["sound"], table["start_s"], table["end_s"])
+    return pd.DataFrame(cells)[COLUMNS_RELEASE]
 
 
 if __name__ == "__main__":

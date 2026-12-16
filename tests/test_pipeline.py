@@ -5,6 +5,7 @@ Fast checks of folds, joins, frame labels, detection, matching, scoring and feat
 import io
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -16,9 +17,75 @@ sys.path.insert(0, str(ROOT))
 
 import dataloader  # noqa: E402
 import evaluate  # noqa: E402
+import figure_3  # noqa: E402
+import figure_4  # noqa: E402
+import inference  # noqa: E402
 
 CONFIG = dataloader.load_config(ROOT / "config.yaml")
 RATE = CONFIG["data"]["rate"]
+# the columns of a label-set file of the release, written out so that a change
+# of the code cannot move them; the Infer files have no audio
+COLUMNS_FILE = ["id", "trial", "animal", "sex", "time_realworld", "type"]
+COLUMNS_FILE += ["window", "event", "confidence_score", "audio"]
+
+
+def test_figure_3_names_three_types_and_cuts_a_panel_at_the_window_edge() -> None:
+    """
+    The three examples are in config, and a panel that starts before its window is cut.
+    """
+    examples = CONFIG["figures"]["type_examples"]
+    assert [example["type"] for example in examples] == [
+        "Both segments",
+        "First segment alone",
+        "Second segment alone",
+    ]
+    events = pd.DataFrame(
+        {
+            "trial": ["Trial24", "Trial24"],
+            "animal": ["c1", "c2"],
+            "sex": ["Heifer", "Heifer"],
+            "time_realworld": [pd.Timestamp("2024-05-11 04:18:34.24")] * 2,
+            "window": ["w1", "w2"],
+            "start_s": [0.5, 9.0],
+            "end_s": [1.5, 9.5],
+        }
+    )
+    windows = pd.DataFrame({"id": ["w1", "w2"], "duration_s": [20.0, 20.0]})
+    release = SimpleNamespace(events=events, windows=windows)
+    example = {"type": "x", "animal": "c1", "segments": {}}
+    example["time_realworld"] = "2024-05-11 04:18:34.24"
+    burp = next(figure_3.find_examples(release, [example], 3.0).itertuples())
+    assert burp.window == "w1"
+    assert (burp.origin_s, burp.begin_s, burp.stop_s) == (-0.5, 0.0, 2.5)
+    line = figure_3.describe_example("a", burp, 3.0)
+    assert line.endswith("2.50 of 3.00 s (cut: 0.50 s at the start, 0.00 s at the end)")
+    for change in ({"animal": "c3"}, {"time_realworld": "2024-05-11 04:18:35.24"}):
+        with pytest.raises(SystemExit, match="no labeled eructation"):
+            figure_3.find_examples(release, [example | change], 3.0)
+
+
+def test_figure_4_puts_an_eructation_in_the_section_of_its_own_clock_hour() -> None:
+    """
+    The section of the day of an eructation is the clock hour at which it starts.
+    """
+    clocks = ["2024-05-11 05:59:59", "2024-05-11 06:00:00", "2026-06-03 01:30:00"]
+    events = pd.DataFrame(
+        {
+            "trial": ["Trial24", "Trial24", "Trial26"],
+            "animal": ["c1", "c1", "240N"],
+            "time_realworld": pd.to_datetime(clocks),
+        }
+    )
+    counts = figure_4.count_burps(events)
+    assert counts["Trial24"].loc["c1"].to_dict() == {
+        "06-10": 1,
+        "10-14": 0,
+        "14-18": 0,
+        "18-22": 0,
+        "22-02": 0,
+        "02-06": 1,
+    }
+    assert counts["Trial26"].loc["240N", "22-02"] == 1
 
 
 def test_fold_table_has_six_balanced_folds() -> None:
@@ -61,6 +128,20 @@ def test_search_split_gives_equal_groups() -> None:
     assert np.bincount(groups).tolist() == [2] * 6
 
 
+def test_search_split_takes_animals_that_do_not_divide() -> None:
+    """
+    Ten animals in six folds give groups of two and one; five animals are refused.
+    """
+    rng = np.random.default_rng(0)
+    values = np.column_stack(
+        [rng.uniform(1, 10, (10, 5)), np.full(10, -50.0), np.ones(10)]
+    )
+    groups = dataloader.search_split(values, 6, 3, 20.0, rng)
+    assert sorted(np.bincount(groups, minlength=6).tolist()) == [1, 1, 2, 2, 2, 2]
+    with pytest.raises(ValueError, match="do not fill"):
+        dataloader.search_split(values[:5], 6, 3, 20.0, rng)
+
+
 def test_measure_uneven_is_zero_when_even() -> None:
     """
     Equal fold sums score 0.
@@ -80,24 +161,103 @@ def test_balance_reference_spreads_setref() -> None:
     assert sorted(pd.Series(folds).value_counts().tolist()) == [2] * 6
 
 
-def test_join_events_uses_the_middle() -> None:
+def write_release(path_release: Path) -> dict:
     """
-    An eructation joins the window of its recording that holds its middle.
+    Write three small label-set files in the columns of the release and give the settings.
     """
-    windows = pd.DataFrame(
-        {
-            "id": ["w1", "w2"],
-            "recording": ["r", "r"],
-            "start": [10.0, 40.0],
-            "end": [30.0, 60.0],
-        }
-    )
-    events = pd.DataFrame(
-        {"id": ["e1"], "recording": ["r"], "start": [29.5], "end": [30.3]}
-    )
-    joined = dataloader.join_events(events, windows)
-    assert joined["window"].tolist() == ["w1"]
-    assert joined["start_s"].iloc[0] == pytest.approx(19.5)
+    buffer = io.BytesIO()
+    sf.write(buffer, np.zeros(RATE, dtype=np.float32), RATE, format="FLAC")
+    rows = [
+        ("SetRef-000001", "c3204", "window_burp", "SetRef-000001", [0.0, 20.0]),
+        ("SetRef-000002", "c3204", "burp_labeled", "SetRef-000001", [3.0, 4.5]),
+        ("Set24-000001", "c3204", "window_burp", "Set24-000001", [0.0, 21.5]),
+        ("Set24-000002", "c3204", "burp_labeled", "Set24-000001", [7.25, 8.0]),
+        ("Set24-000003", "c3204", "burp_labeled", "SetRef-000001", [12.5, 13.75]),
+        ("Set24-000004", "c3204", "burp_labeled", "Set24-999999", [1.0, 2.0]),
+        ("Set26-000001", "240N", "window_background", "Set26-000001", [0.0, 60.0]),
+    ]
+    table = pd.DataFrame(rows, columns=["id", "animal", "type", "window", "event"])
+    table["trial"] = np.where(table["animal"] == "240N", "Trial26", "Trial24")
+    table["sex"] = np.where(table["animal"] == "240N", "Steer", "Heifer")
+    table["time_realworld"] = pd.Timestamp("2024-05-11 04:18:34")
+    table["confidence_score"] = np.nan
+    is_window = table["type"].isin(dataloader.TYPES_WINDOW)
+    table["audio"] = [
+        {"bytes": buffer.getvalue(), "path": f"{name}.flac"} if has_sound else None
+        for name, has_sound in zip(table["id"], is_window)
+    ]
+    (path_release / "data").mkdir(parents=True)
+    for name in CONFIG["data"]["label_sets"]:
+        rows_file = table[table["id"].str.startswith(f"{name}-")]
+        rows_file[COLUMNS_FILE].to_parquet(path_release / "data" / f"{name}.parquet")
+    overrides = {"data.local_dir": str(path_release), "data.cache": str(path_release)}
+    return dataloader.load_config(ROOT / "config.yaml", overrides)
+
+
+def test_events_join_their_window_by_its_id_across_files(tmp_path: Path) -> None:
+    """
+    An eructation joins the window it names, in its own file or in another one.
+    """
+    release = dataloader.Release(write_release(tmp_path))
+    events = release.events.set_index("id")
+    assert events["window"].to_dict() == {
+        "SetRef-000002": "SetRef-000001",
+        "Set24-000002": "Set24-000001",
+        "Set24-000003": "SetRef-000001",
+    }
+    assert events.loc["Set24-000003", "label_set"] == "Set24"
+    places = events.loc["Set24-000003", ["start_s", "end_s"]].tolist()
+    assert places == [12.5, 13.75]
+    windows = release.windows.set_index("id")
+    assert windows["duration_s"].to_dict() == {
+        "SetRef-000001": 20.0,
+        "Set24-000001": 21.5,
+        "Set26-000001": 60.0,
+    }
+    assert "recording" not in release.rows.columns
+
+
+def test_a_window_of_another_file_trains_the_set_of_its_eructation(
+    tmp_path: Path,
+) -> None:
+    """
+    Model_Set24 learns the SetRef window that holds a Set24 eructation, not its SetRef label.
+    """
+    config = write_release(tmp_path)
+    tables = dataloader.build_tables(dataloader.Release(config), "Set24", config)
+    kinds = tables["windows"].set_index("id")["kind"].to_dict()
+    assert kinds == {
+        "SetRef-000001": "with",
+        "Set24-000001": "with",
+        "Set26-000001": "held",
+    }
+    assert tables["events"]["uri"].tolist() == ["Set24-000001", "SetRef-000001"]
+    assert tables["gaps"].to_dict("records") == [
+        {"uri": "SetRef-000001", "start_s": 3.0, "end_s": 4.5}
+    ]
+
+
+def test_detection_rows_keep_the_sound_file_and_the_seconds_in_it(
+    tmp_path: Path,
+) -> None:
+    """
+    A detection row has the release columns; window names its sound file, event its seconds.
+    """
+    path_clock = tmp_path / "clock.csv"
+    path_clock.write_text("window,time_start\nrec_a,2026-06-03 10:00:00\n")
+    args = SimpleNamespace(trial="Trial26", animal="240N", sex="Steer")
+    args.clock = path_clock
+    rows = [("rec_a", 61.204, 62.0, 0.91234), ("rec_b", 5.0, 5.5, 0.5)]
+    table = inference.format_detections(rows, args)
+    assert list(table.columns) == COLUMNS_FILE[:-1]
+    assert table["type"].unique().tolist() == ["burp_inference"]
+    assert table["window"].tolist() == ["rec_a", "rec_b"]
+    assert table["event"].tolist() == [[61.2, 62.0], [5.0, 5.5]]
+    assert table["time_realworld"].iloc[0] == pd.Timestamp("2026-06-03 10:01:01.200")
+    assert pd.isna(table["time_realworld"].iloc[1])
+    places = dataloader.locate_detections(table)
+    assert places["sound"].tolist() == ["rec_a", "rec_b"]
+    assert places[["start_s", "end_s"]].to_numpy().tolist() == table["event"].tolist()
 
 
 def test_label_steps_marks_half_covered_steps() -> None:

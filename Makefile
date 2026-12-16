@@ -30,7 +30,7 @@ evaluate:
 		--steps scores,features,embedding,attention
 
 figures:
-	for n in 3 4 5 6 7; do $(PYTHON) figure_$$n.py --config $(CONFIG) --out $(OUT) || exit 1; done
+	for n in 3 4 5 6 7 8; do $(PYTHON) figure_$$n.py --config $(CONFIG) --out $(OUT) || exit 1; done
 
 test:
 	$(PYTHON) -m pytest -q

@@ -22,7 +22,7 @@ GRAY_NULL = "#8c8c8c"
 GRAY_LIGHT = "#c8c8c8"
 INK = "#1a1a1a"
 DPI_PNG = 600
-# the display mel-spectrogram (figures 4 and 7)
+# the display mel-spectrogram (figures 3, 5 and 8)
 BANDS_MEL = 128
 FREQUENCY_HIGH = 4000.0
 WINDOW_MEL = 512
@@ -143,8 +143,8 @@ def save_figure(figure: plt.Figure, path_stem: Path) -> list:
         The two paths.
 
     Example:
-        >>> save_figure(figure, Path("out/figures/figure_5"))[0].name
-        'figure_5.pdf'
+        >>> save_figure(figure, Path("out/figures/figure_6"))[0].name
+        'figure_6.pdf'
     """
     path_stem.parent.mkdir(parents=True, exist_ok=True)
     paths = [path_stem.with_suffix(".pdf"), path_stem.with_suffix(".png")]
@@ -188,3 +188,22 @@ def compute_picture(samples: np.ndarray, rate: int) -> dict:
         "times": np.arange(levels.shape[1]) * hop / rate,
         "limits": np.percentile(levels, PERCENTILES_MEL),
     }
+
+
+def place_height(hertz: float) -> float:
+    """
+    Give the height of a frequency in the display picture, in mel bands.
+
+    Arguments:
+        hertz: frequency (Hz).
+
+    Returns:
+        Position from 0 to BANDS_MEL.
+
+    Example:
+        >>> place_height(4000.0)
+        128.0
+    """
+    return float(
+        librosa.hz_to_mel(hertz) / librosa.hz_to_mel(FREQUENCY_HIGH) * BANDS_MEL
+    )
