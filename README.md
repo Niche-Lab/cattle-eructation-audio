@@ -3,36 +3,39 @@
 Code for the cattle eructation audio dataset on Hugging Face: [Niche-Squad/cattle-eructation-audio](https://huggingface.co/datasets/Niche-Squad/cattle-eructation-audio).
 It loads the windows, splits the animals into folds, trains SSLAM frame detectors, runs the technical validation, detects eructations in your own sound files, and draws the figures.
 All data are read from the Hugging Face release; every setting is in `config.yaml`.
-The release holds the reviewed windows as sound and the detections as rows; the one-hour recordings of the two trials are not released.
+The release holds the reviewed windows and the windows around the detections, each with its sound; the one-hour recordings of the two trials are not released.
 
 ## Datasets and models
 
-| Dataset | Trial | Events | Count |
+| Dataset | Trial | Rows | Count |
 |---|---|---|---|
-| SetRef | Trial24 | eructations of Trial24 accepted by at least four of five raters (`burp_labeled`), in reviewed windows | 322 eructations, 312 windows, 27 animals |
-| Set24 | Trial24 | eructation labels in reviewed windows, plus windows without eructation | 3,274 eructations, 4,290 windows, 30 animals |
-| Set26 | Trial26 | eructation labels in reviewed windows, plus windows without eructation | 1,296 eructations, 1,673 windows, 12 animals |
-| Infer24 | Trial24 | detections of Model_SetAll on the one-hour recordings (`burp_inference`) | 259,831 detections, 30 animals |
-| Infer26 | Trial26 | detections of Model_SetAll on the one-hour recordings (`burp_inference`) | 69,869 detections, 12 animals |
+| SetRef | Trial24 | reviewed windows with the eructations of Trial24 accepted by at least four of five raters | 312 windows, 322 eructations, 27 animals |
+| Set24 | Trial24 | reviewed windows with the eructation labels of Trial24, and windows without eructation | 4,301 windows, 3,274 eructations, 30 animals |
+| Set26 | Trial26 | reviewed windows with the eructation labels of Trial26, and windows without eructation | 1,673 windows, 1,296 eructations, 12 animals |
+| Infer24 | Trial24 | windows around the detections of Model_SetAll on the one-hour recordings | 220,470 windows, 259,831 detections, 30 animals |
+| Infer26 | Trial26 | windows around the detections of Model_SetAll on the one-hour recordings | 63,037 windows, 69,869 detections, 12 animals |
+| Recordings | both | the one-hour recordings: start and length, no sound | 10,521 recordings, 42 animals |
 
-Every file has the same columns, except that Infer24 and Infer26 have no `audio`.
+Each row of the first five files is one window with its sound.
 
-| Column | Type | Meaning |
-|---|---|---|
-| `id` | text | Identifier of the row: the name of its file and a number, such as `Set24-000003`. |
-| `trial` | text | `Trial24` or `Trial26`. |
-| `animal` | text | Tag of the animal. |
-| `sex` | text | `Heifer` or `Steer`. |
-| `time_realworld` | timestamp | Clock time at the start of the event. |
-| `type` | text | `window_burp` (reviewed window with eructation), `window_background` (reviewed window without eructation), `burp_labeled` (labeled eructation) or `burp_inference` (detection). |
-| `window` | text | Identifier of the reviewed window that holds the event; a window names itself. For a detection, the name of the sound file it was found in, which in Infer24 and Infer26 is a one-hour recording. |
-| `event` | two numbers | Onset and offset of the event, in seconds from the start of its window. |
-| `confidence_score` | number | Score of a detection, from 0.50 to 1; empty in the other rows. |
-| `audio` | FLAC bytes and path | Sound of a window at 8 kHz, with the path `<id>.flac`; empty in the eructation rows. |
+| Column | Type | Files | Meaning |
+|---|---|---|---|
+| `id` | text | all | Identifier of the window: the name of its file and a number, such as `Set24-000003`. |
+| `trial` | text | all | `Trial24` or `Trial26`. |
+| `animal` | text | all | Tag of the animal. |
+| `sex` | text | all | `Heifer` or `Steer`. |
+| `time_realworld` | timestamp | all | Clock time at the start of the window; in Recordings, at the start of the recording. |
+| `type` | text | SetRef, Set24, Set26 | `window_burp` (reviewed window with eructation) or `window_background` (reviewed window without eructation). |
+| `event` | list of two numbers | all but Recordings | Onset and offset of each eructation or detection in the window, in seconds from the start of the window; empty in a window without eructation. |
+| `confidence_score` | list of numbers | Infer24, Infer26 | Score of each detection of `event`, in the same order: the highest probability of the detector at the 160 ms time steps of the detection, from 0.50 to 1. |
+| `audio` | FLAC bytes and path | all but Recordings | Sound of the window at 8 kHz, with the path `<id>.flac`. |
+| `duration_s` | number | Recordings | Length of the recording in seconds. |
 
-The `event` of a window is 0 and the length of the window.
-An eructation and its window are rows of the same file, except 33 eructations of Set24 whose window is a row of SetRef.
-The `event` of a detection counts from the start of the sound file that `window` names.
+Each of SetRef, Set24 and Set26 lists the eructations of its own label set.
+Eleven windows hold eructations of SetRef and of Set24: they are rows of SetRef and rows of Set24, with the same animal, `time_realworld` and sound, and each row lists the eructations of its file.
+`dataloader.py` counts such a window once (6,275 windows, 4,892 eructations).
+A window of Infer24 or Infer26 is cut around detections: each detection lies at the center of 20 s of its recording, and spans that overlap are merged into one longer window.
+Infer24 holds 26 GB and Infer26 6 GB; the code reads their columns without `audio`, so the sound is not downloaded.
 
 | Model | Trained on |
 |---|---|
@@ -66,18 +69,25 @@ path = hf_hub_download(
 table = pd.read_parquet(path)  # audio column: FLAC bytes of each window
 ```
 
-Cut one eructation out of the sound of its window; its `event` is its place in that sound:
+Cut one eructation out of the sound of its window; each item of `event` is its place in that sound:
 
 ```python
 import io
 
 import soundfile as sf
 
-windows = table.set_index("id")
-burp = table[table["type"] == "burp_labeled"].iloc[0]
-samples, rate = sf.read(io.BytesIO(windows.loc[burp["window"], "audio"]["bytes"]))
-onset, offset = burp["event"]
+window = table[table["type"] == "window_burp"].iloc[0]
+samples, rate = sf.read(io.BytesIO(window["audio"]["bytes"]))
+onset, offset = window["event"][0]
 clip = samples[round(onset * rate) : round(offset * rate)]
+```
+
+Read the detections of Infer26 without their sound:
+
+```python
+path = "hf://datasets/Niche-Squad/cattle-eructation-audio/data/Infer26.parquet"
+columns = ["animal", "time_realworld", "event", "confidence_score"]
+detections = pd.read_parquet(path, columns=columns)
 ```
 
 Cache the 16 kHz windows and print the folds:
@@ -101,7 +111,8 @@ python evaluate.py --config config.yaml --runs runs/ --out out/ --steps scores,f
 ```
 
 Detect eructations in your own sound files (WAV or FLAC) with a trained detector.
-The output has the columns of Infer24 and Infer26: `window` is the name of the sound file without its suffix, and `event` is in seconds from the start of that file.
+The output has the columns of Infer24 and Infer26: one row per window of 20 s around the detections, with its sound, and `event` in seconds from the start of the window.
+`--places` also writes where each window lies in its sound file (`id`, `sound`, `start_s`, `end_s`), `--recordings` writes one row per sound file in the columns of Recordings, and `--clock` takes a CSV with the clock time at the start of each sound file (`sound`, `time_start`), which fills `time_realworld`.
 
 ```bash
 python inference.py --config config.yaml --checkpoint runs/SetAll/p0/f1/checkpoints/best.pt --audio my_audio/ --out detections.parquet
@@ -145,16 +156,17 @@ Three environment variables change this: `ERUCTATION_WEIGHTS` names a local file
 | Endpoint | Argument | Type | Default | Meaning | Returns |
 |---|---|---|---|---|---|
 | `GET /info` | none | | | | Version of the detector, the label sets it learned, the sound it reads, the chunk length (5.12 s), the time step (160 ms) and the default threshold. |
-| `POST /train` | `annotations` | path | required | Parquet file with the columns of the release (`id`, `trial`, `animal`, `sex`, `time_realworld`, `type`, `window`, `event`, `confidence_score`, `audio`): window rows with their sound, and eructation rows that name their window; a column `split` (`train`, `val`, `test`) is used when present. | Path of the model weights, and precision, recall and F1 on val and test. |
+| `POST /train` | `annotations` | path | required | Parquet file with the columns of SetRef, Set24 and Set26 (`id`, `trial`, `animal`, `sex`, `time_realworld`, `type`, `event`, `audio`): one row per window with its sound and its eructations; a column `split` (`train`, `val`, `test`) is used when present. | Path of the model weights, and precision, recall and F1 on val and test. |
+| | `weights` | path | `SSLAM` | Model weights that the training starts from: `SSLAM` (the pre-trained SSLAM backbone), `Model_SetAll` (the released detector), or the path of a checkpoint of `train.py` or of `/train`. | |
 | | `k` | integer | 6 | Number of folds by animal when the file has no column `split` (3 to 8). | |
 | | `out` | path | `runs/<file name>` beside the file | Optional. Folder that receives `checkpoints/best.pt` and the 16 kHz copy of the windows. | |
-| `POST /eval` | `weights` | path | `Model_SetAll` | Model weights to score. | Precision, recall, F1 and the false positive rate on the windows without eructation. |
-| | `annotations` | path | required | Parquet file with the columns of the release. | |
+| `POST /eval` | `annotations` | path | required | Parquet file with the columns of SetRef, Set24 and Set26. | Precision, recall, F1 and the false positive rate on the windows without eructation. |
+| | `weights` | path | `Model_SetAll` | Model weights to score. | |
 | | `conf` | number | 0.50 | Confidence threshold of a detection. | |
-| `POST /detect` | `weights` | path | `Model_SetAll` | Model weights to run. | `detections`: one row per detection with the columns of the release except `audio`, of type `burp_inference`; also `recordings` (number of sound files read), `count` (number of detections) and `out`. |
+| `POST /detect` | `audio` | path | required | One sound file (WAV or FLAC) or a directory of sound files. | `detections`: one row per window with the columns of Infer24 and Infer26 except `audio`; also `places` (the sound file of each window and its span in that file), `recordings` (number of sound files read), `windows` (number of rows), `count` (number of detections) and `out`. |
+| | `weights` | path | `Model_SetAll` | Model weights to run. | |
 | | `conf` | number | 0.50 | Confidence threshold of a detection. | |
-| | `audio` | path | required | One sound file (WAV or FLAC) or a directory of sound files. | |
-| | `out` | path | none | Optional. Parquet file that also receives the rows. | |
+| | `out` | path | none | Optional. Parquet file that receives the rows with their sound. | |
 
 ```bash
 curl localhost:8000/info
@@ -163,9 +175,9 @@ curl -X POST localhost:8000/eval -H 'Content-Type: application/json' -d '{"annot
 curl -X POST localhost:8000/detect -H 'Content-Type: application/json' -d '{"audio": "/data/my_audio", "out": "/data/detections.parquet"}'
 ```
 
-Train and eval join an eructation to the window row that it names in `window`, and read its place in the sound of that window from `event`.
-An eructation whose window is not a row of the file is left out; this happens to the 33 eructations of Set24 whose window is a row of SetRef when `Set24.parquet` is sent alone.
-Train reads the column `split` of the window rows; an eructation follows its window.
+Train and eval read the eructations of a window from its `event`, in seconds from the start of its sound.
+A file answers 422 when a `type` is not a window type, a window has no sound, or an id is there twice.
+Train reads the column `split` of the rows.
 It trains on `train` and reports the scores on `val` and `test`.
 Without that column, train splits the animals into `k` folds with the fold search of `dataloader.py`: no animal falls in two folds, and the search evens the share of each trial and the number of eructations between the folds.
 It then tests on fold 1, validates on fold 2, and trains on the other folds; every trial of the file needs at least `k` animals.
@@ -173,8 +185,11 @@ A detection starts where the probability rises above `conf` and ends where it fa
 A detection is a true positive when its intersection over union with a labeled eructation is at least 0.30.
 The false positive rate is the share of the time of the windows without eructation that lies inside detections, and it is `null` when the file has no such window.
 Detect runs on your own sound files.
-In its rows, `window` is the name of the sound file without its suffix and `event` is in seconds from the start of that file.
+It puts each detection at the center of 20 s of its sound file and merges the spans that overlap, as in Infer24 and Infer26.
+In its rows, `event` is in seconds from the start of the window, and `places` gives the sound file of each window, without its suffix, and the start and end of the window in that file.
 It leaves `trial`, `animal` and `sex` empty and `time_realworld` null, because a sound file does not carry them.
 
 Citation: see the dataset card at https://huggingface.co/datasets/Niche-Squad/cattle-eructation-audio.
 License: MIT (see `LICENSE`).
+
+<!-- gemma: 111999f3ec62 draft 2026-12-16 -->

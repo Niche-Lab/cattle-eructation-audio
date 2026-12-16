@@ -218,7 +218,12 @@ def name_run(path_runs: Path, label_set: str, permutation: int, fold: int) -> Pa
 
 
 def train_model(
-    data: DetectorData, fold: int, path_run: Path, config: dict, device: str
+    data: DetectorData,
+    fold: int,
+    path_run: Path,
+    config: dict,
+    device: str,
+    detector: torch.nn.Module | None = None,
 ) -> dict:
     """
     Fine-tune every layer and keep the weights of the best validation epoch.
@@ -229,6 +234,9 @@ def train_model(
         path_run: folder of the run.
         config: the settings (train).
         device: torch device.
+        detector: the detector that the training starts from, a FrameDetector
+            made with train.drop_path; None starts from the pre-trained SSLAM
+            backbone and a new head.
 
     Returns:
         path_best, score_best, epoch_best, epochs_run, seconds_fit.
@@ -240,7 +248,9 @@ def train_model(
     from model import FrameDetector, group_parameters
 
     train = config["train"]
-    detector = FrameDetector(config["sslam"], train["drop_path"]).to(device)
+    if detector is None:
+        detector = FrameDetector(config["sslam"], train["drop_path"])
+    detector = detector.to(device)
     loader_train = data.loader(fold, "train")
     loader_validation = data.loader(fold, "validation")
     groups = group_parameters(

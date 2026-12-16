@@ -10,6 +10,7 @@ data:
     Set24: Trial24
     Set26: Trial26
   infer_files: [Infer24, Infer26]
+  recordings_file: Recordings   # the one-hour recordings: start and length, no sound
   rate: 8000             # sample rate of the release audio (Hz)
 
 paths:
@@ -75,6 +76,7 @@ detect:
   min_length_s: 0.10
   iou_min: 0.30
   hop_s: 2.56            # chunk hop when predicting windows and sound files
+  window_s: 20.0         # sound that inference.py cuts around a detection
 
 features:
   frame_s: 0.160
@@ -102,11 +104,12 @@ validation:
   shuffles: 1000               # silhouette shuffles
   seed_shuffles: 20261210
   seed_background: 20261209
-  attention_examples:          # release ids, figure_8.py rows
-    - Set24-001099
-    - SetRef-000551
-    - Set26-002566
-    - Set26-000721
+  # figure_8.py rows; an eructation is named by its release row and its number in it
+  attention_examples:
+    - Set24-000584-01
+    - SetRef-000271-01
+    - Set26-001443-01
+    - Set26-000412-01
 
 figures:
   # figure_3.py panels: an eructation is named by its animal and the clock time
@@ -118,6 +121,7 @@ figures:
       segments:
         First segment: [0.03, 0.80]
         Second segment: [1.54, 1.67]
+      low_hertz: 200.0           # an arrow points at the energy below this frequency
     - type: First segment alone
       animal: 269N
       time_realworld: "2026-07-05 18:47:31.60"
@@ -129,7 +133,5 @@ figures:
       segments:
         Second segment: [0.50, 0.60]
   type_span_s: 3.0               # stretch of sound of each figure_3.py panel
-  feature_example: Set24-002272  # figure_5.py
+  feature_example: Set24-001222-01  # figure_5.py: an eructation, <row id>-<number>
   feature_band: [320.0, 640.0]
-  # length of one of the one-hour recordings, which are not released (figure_4.py)
-  recording_hours: 1.0

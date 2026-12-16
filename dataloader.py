@@ -3,20 +3,29 @@ Load the Hugging Face release, assign folds, and feed the detector.
 
 Before running:
     The release is on the Hub (config.yaml data.dataset) or in data.local_dir.
-    A label-set file (SetRef, Set24, Set26) holds window rows and eructation
-    rows (trial, sex, time_realworld and confidence_score are left out below):
-                  id animal          type         window           event  \
-    0  SetRef-000001   c2K4   window_burp  SetRef-000001    [0.0, 20.04]
-    1  SetRef-000002   c2K4  burp_labeled  SetRef-000001  [10.85, 12.86]
-    2  SetRef-000003   c2K4   window_burp  SetRef-000003    [0.0, 20.79]
-                       audio
-    0  {'bytes': b'fLaC...'}
-    1                   None
-    2  {'bytes': b'fLaC...'}
-    A window names itself in window, its event is [0, its length in s] and it
-    carries its sound. An eructation names the window that holds it, a row of
-    its own file or of another label-set file, and its event is its onset and
-    offset in s from the start of that window.
+    A label-set file (SetRef, Set24, Set26) holds one row per reviewed window
+    (trial, sex and time_realworld are left out below):
+                   id animal          time_realworld         type  \
+    10  SetRef-000011   c2K4 2024-05-12 03:09:27.340  window_burp
+    11  SetRef-000012   c2K4 2024-05-12 03:10:11.040  window_burp
+    12  SetRef-000013   c2K4 2024-05-12 03:10:47.540  window_burp
+                                 event                  audio
+    10                [[13.46, 14.45]]  {'bytes': b'fLaC...'}
+    11                [[26.11, 26.57]]  {'bytes': b'fLaC...'}
+    12  [[3.39, 5.62], [24.93, 26.26]]  {'bytes': b'fLaC...'}
+    A window carries its sound, and time_realworld is the clock time at its
+    start. event lists the onset and offset of every eructation of the label
+    set of the file marked in the window, in s from the start of the window
+    and in order of onset: the label set of an eructation is the file it is
+    in. A window of type window_background has no eructation and an empty
+    list. The length of a window is the length of its sound. A window of
+    SetRef that also holds Set24 eructations is a second time in Set24, with
+    the same animal, time_realworld and sound, and lists its Set24
+    eructations there:
+                 id animal          time_realworld         type          event
+    3  Set24-000004   c2K4 2024-05-12 03:10:11.040  window_burp  [[1.34, 2.4]]
+    Such a twin row is not a window of its own: its eructations belong to the
+    window of SetRef (find_twins).
 
 Goal:
     Cache every window at 16 kHz and print or search the folds by animal.
@@ -48,15 +57,22 @@ from torch.utils.data import DataLoader
 
 TYPE_WINDOW_BURP = "window_burp"
 TYPE_WINDOW_BACKGROUND = "window_background"
-TYPE_BURP = "burp_labeled"
-TYPE_DETECTION = "burp_inference"
 TYPES_WINDOW = [TYPE_WINDOW_BURP, TYPE_WINDOW_BACKGROUND]
 KIND_HELD = "held"
-# the columns of every release file, in order; the label-set files add audio
-COLUMNS_RELEASE = ["id", "trial", "animal", "sex", "time_realworld", "type"]
-COLUMNS_RELEASE += ["window", "event", "confidence_score"]
-# what the pipeline reads of a label-set file, beside its audio
-COLUMNS_LABEL = [name for name in COLUMNS_RELEASE if name != "confidence_score"]
+# the columns that every release file starts with
+COLUMNS_HEAD = ["id", "trial", "animal", "sex", "time_realworld"]
+# the columns of a label-set file (SetRef, Set24, Set26), in order; the label
+# set of an eructation is the file it is in
+COLUMNS_LABEL = [*COLUMNS_HEAD, "type", "event", "audio"]
+# the columns of a file of detections (Infer24, Infer26), in order; their audio
+# takes gigabytes, so read these files with the columns you need and without it
+COLUMNS_INFER = [*COLUMNS_HEAD, "event", "confidence_score", "audio"]
+# the columns of Recordings, the table of the one-hour recordings, in order
+COLUMNS_RECORDING = [*COLUMNS_HEAD, "duration_s"]
+# the columns of a window row that hold one value per event of the window
+COLUMNS_EVENT = ["confidence_score"]
+# two rows of two label-set files with the same values here are one window
+COLUMNS_TWIN = ["animal", "time_realworld"]
 RATE_RELEASE = 8000
 FLOOR_LEVEL = 1e-10
 # the fold search evens these totals per trial; the last two give the mean level
@@ -208,20 +224,28 @@ def read_file(config: dict, name: str, columns: list | None = None) -> pd.DataFr
 
     Arguments:
         config: the settings.
-        name: SetRef, Set24, Set26, Infer24 or Infer26.
-        columns: the columns to read; None reads all.
+        name: SetRef, Set24, Set26, Infer24, Infer26 or Recordings.
+        columns: the columns to read; None reads all. Name the columns of
+            Infer24 and Infer26 and leave audio out: their sound takes
+            gigabytes.
 
     Returns:
         The rows of the file.
 
     Example:
-        >>> read_file(config, "SetRef", ["id", "type"]).head(1)
-                     id         type
+        >>> read_file(config, "SetRef", ["id", "type"]).head(3)
+                      id         type
         0  SetRef-000001  window_burp
+        1  SetRef-000002  window_burp
+        2  SetRef-000003  window_burp
     """
     data = config["data"]
     if data.get("local_dir"):
         path = Path(data["local_dir"]) / "data" / f"{name}.parquet"
+    elif columns and "audio" not in columns:
+        # without the sound, only the named columns travel from the Hub
+        revision = data.get("revision") or "main"
+        path = f"hf://datasets/{data['dataset']}@{revision}/data/{name}.parquet"
     else:
         from huggingface_hub import hf_hub_download
 
@@ -238,11 +262,14 @@ class Release:
     """
     The reviewed windows and the labeled eructations of the release.
 
-    Make it with `Release(config)`. `windows` has one row per window with its
-    `duration_s`; `events` has one row per eructation with `window`, the id of
-    the window that holds it, and `start_s`, `end_s` in seconds from the start
-    of that window. `audio(id)` decodes a window at 8 kHz and `path_wav(id)` is
-    its 16 kHz copy, written by `prepare`.
+    Make it with `Release(config)`. `rows` has the rows of the label-set files
+    as they are, with `file`, the name of their file; `twins` names the rows
+    that repeat a window of an earlier file; `windows` has one row per window
+    with its `duration_s`, the length of its sound; `events` has one row per
+    eructation with `window`, the id of the window that holds it, `start_s`
+    and `end_s` in seconds from the start of that window, and its
+    `label_set`, the file it is in. `audio(id)` decodes a window at 8 kHz and
+    `path_wav(id)` is its 16 kHz copy, written by `prepare`.
     """
 
     def __init__(self, config: dict) -> None:
@@ -256,18 +283,36 @@ class Release:
         Every row of the three label-set files, without audio.
 
         Returns:
-            The columns of COLUMNS_LABEL with file, and start_s and end_s in
-            place of event.
+            The columns of COLUMNS_LABEL except audio, with file, the name of
+            the file of the row, in the order of data.label_sets.
 
         Example:
-            >>> release.rows["file"].unique().tolist()
-            ['SetRef', 'Set24', 'Set26']
+            >>> release.rows[["id", "time_realworld", "type", "event", "file"]].head(3)
+                          id          time_realworld         type             event    file
+            0  SetRef-000001 2024-05-11 14:46:30.000  window_burp  [[10.85, 12.86]]  SetRef
+            1  SetRef-000002 2024-05-11 15:25:05.140  window_burp   [[14.71, 15.3]]  SetRef
+            2  SetRef-000003 2024-05-12 02:08:12.840  window_burp  [[20.45, 22.85]]  SetRef
         """
+        columns = [name for name in COLUMNS_LABEL if name != "audio"]
         parts = [
-            read_file(self.config, name, COLUMNS_LABEL).assign(file=name)
+            read_file(self.config, name, columns).assign(file=name)
             for name in self.sets
         ]
-        return unpack_events(pd.concat(parts, ignore_index=True))
+        return pd.concat(parts, ignore_index=True)
+
+    @cached_property
+    def twins(self) -> dict:
+        """
+        The rows that repeat a window of an earlier file, from find_twins.
+
+        Returns:
+            {id of the twin row: id of its window}.
+
+        Example:
+            >>> release.twins["Set24-000004"]
+            'SetRef-000012'
+        """
+        return find_twins(self.rows)
 
     @cached_property
     def windows(self) -> pd.DataFrame:
@@ -275,18 +320,25 @@ class Release:
         The reviewed windows, with kind_source (with or without) and duration_s.
 
         Returns:
-            One row per window.
+            One row per window, in the order of the rows: the rows without
+            the twins and without event, kind_source from type, and
+            duration_s, the length of the sound of the window (s).
 
         Example:
-            >>> len(release.windows)
-            6275
+            >>> release.windows[["id", "file", "kind_source", "duration_s"]].head(3)
+                          id    file kind_source  duration_s
+            0  SetRef-000001  SetRef        with    20.04250
+            1  SetRef-000002  SetRef        with    20.79475
+            2  SetRef-000003  SetRef        with    40.53975
         """
-        rows = self.rows[self.rows["type"].isin(TYPES_WINDOW)].copy()
-        is_burp = rows["type"] == TYPE_WINDOW_BURP
-        rows["kind_source"] = np.where(is_burp, "with", "without")
-        rows["duration_s"] = rows["end_s"] - rows["start_s"]
-        columns = ["window", "start_s", "end_s"]
-        return rows.drop(columns=columns).reset_index(drop=True)
+        is_twin = self.rows["id"].isin(self.twins)
+        windows = self.rows[~is_twin].drop(columns="event").reset_index(drop=True)
+        is_burp = windows["type"] == TYPE_WINDOW_BURP
+        windows["kind_source"] = np.where(is_burp, "with", "without")
+        windows["duration_s"] = [
+            measure_duration(self.sounds[window]) for window in windows["id"]
+        ]
+        return windows
 
     @cached_property
     def events(self) -> pd.DataFrame:
@@ -294,14 +346,24 @@ class Release:
         The labeled eructations with label_set and their window.
 
         Returns:
-            One row per eructation; its window may be a row of another file.
+            One row per eructation, from unpack_events, in the order of the
+            rows and of the onsets in each row: id, trial, animal, sex,
+            time_realworld (clock time of the onset), window, start_s, end_s
+            and label_set (the file of its row). The window of an eructation
+            of a twin row is the window that the twin repeats.
 
         Example:
+            >>> release.events[["id", "window", "start_s", "end_s", "label_set"]].iloc[322:325]
+                              id         window  start_s  end_s label_set
+            322  Set24-000003-01   Set24-000003    12.03  12.94     Set24
+            323  Set24-000004-01  SetRef-000012     1.34   2.40     Set24
+            324  Set24-000005-01   Set24-000005    13.86  16.15     Set24
             >>> release.events["label_set"].value_counts()["SetRef"]
             322
         """
-        rows = self.rows[self.rows["type"] == TYPE_BURP]
-        return join_events(rows.rename(columns={"file": "label_set"}), self.windows)
+        events = unpack_events(self.rows.drop(columns="type"))
+        events["window"] = events["window"].map(lambda name: self.twins.get(name, name))
+        return events.rename(columns={"file": "label_set"})
 
     @cached_property
     def sounds(self) -> dict:
@@ -309,14 +371,16 @@ class Release:
         The FLAC of every window, by window id.
 
         Returns:
-            {id: {"bytes": ..., "path": ...}}.
+            {id: {"bytes": ..., "path": ...}}; a twin row repeats the sound of
+            its window and is left out.
 
         Example:
             >>> len(release.sounds)
             6275
         """
         parts = [read_file(self.config, name, ["id", "audio"]) for name in self.sets]
-        table = pd.concat(parts, ignore_index=True).dropna(subset=["audio"])
+        table = pd.concat(parts, ignore_index=True)
+        table = table[~table["id"].isin(self.twins)]
         return dict(zip(table["id"], table["audio"]))
 
     def audio(self, window: str) -> np.ndarray:
@@ -451,112 +515,143 @@ def measure_level(sound: dict) -> float:
     return float(10 * np.log10(power + FLOOR_LEVEL))
 
 
+def measure_duration(sound: dict) -> float:
+    """
+    Give the length of the sound of one window, read from its FLAC header.
+
+    Arguments:
+        sound: an audio cell of the release, with bytes.
+
+    Returns:
+        The length (s): the number of samples over the sample rate. No sample
+        is decoded.
+
+    Example:
+        >>> measure_duration(release.sounds["SetRef-000001"])
+        20.0425
+    """
+    return float(sf.info(io.BytesIO(sound["bytes"])).duration)
+
+
 def unpack_events(rows: pd.DataFrame) -> pd.DataFrame:
     """
-    Split the event column of release rows into start_s and end_s.
+    Give one row per event of window rows: an eructation or a detection.
 
     Arguments:
-        rows: release rows with event, [onset, offset] in s.
+        rows: window rows of a label-set file or of an Infer file, with id and
+            event, the list of the [onset, offset] of every event in the
+            window (s from the start of the window). confidence_score, when
+            it is there, holds one value per event.
 
     Returns:
-        The rows with start_s and end_s in place of event.
+        One row per event, in the order of the rows and of the events in each
+        row: id (the id of the row, a hyphen and the 2-digit number of the
+        event in the row), the other columns of the row, window (the id of
+        the row), start_s and end_s (s from the start of the window), and
+        confidence_score as one value. time_realworld becomes the clock time
+        of the onset, rounded to 10 ms, when the rows hold a clock time. A
+        row whose event is not a list of pairs, or whose confidence_score
+        does not hold one value per event, raises ValueError. This function,
+        pack_events and find_twins are the only code that knows how the rows
+        keep their events.
 
     Example:
-        >>> rows[["id", "window", "event"]].head(3)
-                      id         window           event
-        0  SetRef-000001  SetRef-000001    [0.0, 20.04]
-        1  SetRef-000002  SetRef-000001  [10.85, 12.86]
-        2  SetRef-000003  SetRef-000003    [0.0, 20.79]
-        >>> unpack_events(rows)[["id", "window", "start_s", "end_s"]].head(3)
-                      id         window  start_s  end_s
-        0  SetRef-000001  SetRef-000001     0.00  20.04
-        1  SetRef-000002  SetRef-000001    10.85  12.86
-        2  SetRef-000003  SetRef-000003     0.00  20.79
+        >>> rows[["id", "time_realworld", "event", "file"]].iloc[11:14]
+                       id          time_realworld                           event    file
+        11  SetRef-000012 2024-05-12 03:10:11.040                [[26.11, 26.57]]  SetRef
+        12  SetRef-000013 2024-05-12 03:10:47.540  [[3.39, 5.62], [24.93, 26.26]]  SetRef
+        13  SetRef-000014 2024-05-12 03:11:33.430                [[14.27, 14.65]]  SetRef
+        >>> unpack_events(rows).iloc[11:14]
+                          id          time_realworld    file         window  start_s  end_s
+        11  SetRef-000012-01 2024-05-12 03:10:37.150  SetRef  SetRef-000012    26.11  26.57
+        12  SetRef-000013-01 2024-05-12 03:10:50.930  SetRef  SetRef-000013     3.39   5.62
+        13  SetRef-000013-02 2024-05-12 03:11:12.470  SetRef  SetRef-000013    24.93  26.26
     """
-    starts = rows["event"].str[0].astype(float)
-    ends = rows["event"].str[1].astype(float)
-    return rows.drop(columns="event").assign(start_s=starts, end_s=ends)
+    counts = rows["event"].str.len()
+    if counts.isna().any():
+        raise ValueError("event must hold a list of [onset, offset] in every row")
+    counts = counts.to_numpy(dtype=int)
+    spans = [span for cell in rows["event"] for span in cell]
+    spans = np.array(spans, dtype=float).reshape(-1, 2)
+    if len(spans) != counts.sum():
+        raise ValueError("event must hold a list of [onset, offset] in every row")
+    names = [name for name in COLUMNS_EVENT if name in rows.columns]
+    places = np.repeat(np.arange(len(rows)), counts)
+    firsts = np.repeat(np.cumsum(counts) - counts, counts)
+    numbers = np.arange(len(places)) - firsts + 1
+    events = rows.drop(columns=["event", *names]).iloc[places].reset_index(drop=True)
+    events["window"] = events["id"]
+    events["id"] = [f"{w}-{n:02d}" for w, n in zip(events["window"], numbers)]
+    events["start_s"], events["end_s"] = spans[:, 0], spans[:, 1]
+    for name in names:
+        if (rows[name].str.len() != counts).any():
+            raise ValueError(f"{name} must hold one value per event of its row")
+        events[name] = [value for cell in rows[name] for value in cell]
+    clocks = events.get("time_realworld")
+    if clocks is not None and pd.api.types.is_datetime64_any_dtype(clocks):
+        onsets = clocks + pd.to_timedelta(events["start_s"], unit="s")
+        events["time_realworld"] = onsets.dt.round("10ms")
+    return events
 
 
-def join_events(events: pd.DataFrame, windows: pd.DataFrame) -> pd.DataFrame:
+def pack_events(
+    starts: np.ndarray | list, ends: np.ndarray | list, origin_s: float = 0.0
+) -> list:
     """
-    Join each eructation to its window: the window row whose id it names.
+    Write the event cell of one window row from the events of the window.
 
     Arguments:
-        events: eructations with window (the id of the reviewed window that
-            holds it) and start_s, end_s (s from the start of that window).
-        windows: windows with id, of every file read; the window of an
-            eructation may be a row of another file than the eructation.
+        starts: onset of each event of the window, in order of onset (s).
+        ends: offset of each event (s).
+        origin_s: start of the window, on the time line of the onsets (s).
 
     Returns:
-        The events whose window is among the windows; an eructation that names
-        a window outside them is dropped, because its sound is not there.
+        The [onset, offset] of each event in s from the start of the window,
+        rounded to 10 ms; no event gives an empty list. unpack_events reads
+        the cell back.
 
     Example:
-        >>> events[["id", "window", "start_s", "end_s"]].tail(3)
-                      id         window  start_s  end_s
-        2  Set24-000004   Set24-000003    12.03  12.94
-        3  Set24-000005  SetRef-000023     1.34   2.40
-        4  Set24-000007   Set24-000006    13.86  16.15
-        >>> windows[["id", "file", "duration_s"]].head(3)
-                      id    file  duration_s
-        0  SetRef-000001  SetRef       20.04
-        1  SetRef-000003  SetRef       20.79
-        2  SetRef-000005  SetRef       40.54
-        >>> join_events(events, windows)["window"].tail(3).tolist()
-        ['Set24-000003', 'SetRef-000023', 'Set24-000006']
+        >>> pack_events([258.081, 262.5], [258.562, 263.0], 248.32)
+        [[9.76, 10.24], [14.18, 14.68]]
     """
-    is_held = events["window"].isin(windows["id"])
-    return events[is_held].reset_index(drop=True)
+    return [
+        [round(float(start) - origin_s, 2), round(float(end) - origin_s, 2)]
+        for start, end in zip(starts, ends)
+    ]
 
 
-def place_detections(sounds: list, starts: list, ends: list) -> dict:
+def find_twins(rows: pd.DataFrame) -> dict:
     """
-    Write the window and event cells of detection rows (type burp_inference).
+    Find the rows that repeat a window of an earlier label-set file.
 
     Arguments:
-        sounds: name of the sound file of each detection.
-        starts: onset of each detection (s from the start of its sound file).
-        ends: offset of each detection (s from the start of its sound file).
+        rows: the rows of the label-set files, one file after the other, with
+            id, animal, time_realworld and file.
 
     Returns:
-        {"window": the sound file names, "event": [onset, offset] rounded to
-        10 ms}. This function and locate_detections are the only code that
-        knows where a detection row keeps its place.
+        {id of the twin row: id of its window}. A twin is a row with the
+        animal and the time_realworld of a row of an earlier file: both are
+        the same window with the same sound, and the twin lists the
+        eructations of the label set of its own file. A twin is not a window
+        of its own; its eructations belong to the window of the earlier file.
+        A row without a clock time is no twin.
 
     Example:
-        >>> place_detections(["rec"], [258.081], [258.562])
-        {'window': ['rec'], 'event': [[258.08, 258.56]]}
+        >>> rows[["id", "animal", "time_realworld", "event", "file"]].iloc[[11, 314, 315]]
+                        id animal          time_realworld             event    file
+        11   SetRef-000012   c2K4 2024-05-12 03:10:11.040  [[26.11, 26.57]]  SetRef
+        314   Set24-000003   c2K4 2024-05-12 03:09:49.310  [[12.03, 12.94]]   Set24
+        315   Set24-000004   c2K4 2024-05-12 03:10:11.040     [[1.34, 2.4]]   Set24
+        >>> find_twins(rows)["Set24-000004"]
+        'SetRef-000012'
     """
-    events = [[round(a, 2), round(b, 2)] for a, b in zip(starts, ends)]
-    return {"window": list(sounds), "event": events}
-
-
-def locate_detections(table: pd.DataFrame) -> pd.DataFrame:
-    """
-    Read the place of detection rows: the sound file and the seconds in it.
-
-    Arguments:
-        table: detection rows with window and event.
-
-    Returns:
-        sound (name of the sound file), start_s and end_s (s from the start of
-        that file), on the index of the table.
-
-    Example:
-        >>> table[["id", "window", "event"]].head(3)
-                       id                  window               event
-        0  Infer24-000001  t1-c2K4-r1-240510-1445     [614.4, 615.04]
-        1  Infer24-000002  t1-c2K4-r1-240510-1445     [729.6, 730.24]
-        2  Infer24-000003  t1-c2K4-r1-240510-1445  [1307.36, 1307.84]
-        >>> locate_detections(table).head(3)
-                            sound  start_s    end_s
-        0  t1-c2K4-r1-240510-1445   614.40   615.04
-        1  t1-c2K4-r1-240510-1445   729.60   730.24
-        2  t1-c2K4-r1-240510-1445  1307.36  1307.84
-    """
-    places = unpack_events(table[["window", "event"]])
-    return places.rename(columns={"window": "sound"})
+    firsts = rows.dropna(subset=COLUMNS_TWIN).drop_duplicates(COLUMNS_TWIN)
+    firsts = firsts[[*COLUMNS_TWIN, "id", "file"]]
+    pairs = rows[[*COLUMNS_TWIN, "id", "file"]].merge(
+        firsts, on=COLUMNS_TWIN, suffixes=("", "_first")
+    )
+    pairs = pairs[pairs["file"] != pairs["file_first"]]
+    return dict(zip(pairs["id"], pairs["id_first"]))
 
 
 def read_folds(config: dict) -> dict:

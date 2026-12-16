@@ -13,6 +13,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 
 WIDTH_DOUBLE = 180.0
 MM_PER_INCH = 25.4
+POINTS_PER_INCH = 72.0
 SIZE_TEXT = 7.0
 SIZE_SMALL = 6.5
 SIZE_LETTER = 8.0
@@ -104,7 +105,9 @@ def size_mm(width: float, height: float) -> tuple:
     return width / MM_PER_INCH, height / MM_PER_INCH
 
 
-def mark_panel(axis: plt.Axes, letter: str, shift: float = 0.0) -> None:
+def mark_panel(
+    axis: plt.Axes, letter: str, shift: float = 0.0, rise: float = 0.0
+) -> None:
     """
     Write a bold panel letter at the top left of an axes.
 
@@ -112,6 +115,8 @@ def mark_panel(axis: plt.Axes, letter: str, shift: float = 0.0) -> None:
         axis: the panel.
         letter: such as a.
         shift: distance left of the axes (mm).
+        rise: distance above the top of the axes (pt), such as the pad of the
+            panel title to put the letter on the line of the title.
 
     Example:
         >>> mark_panel(axis, "a", 8.0)
@@ -119,9 +124,10 @@ def mark_panel(axis: plt.Axes, letter: str, shift: float = 0.0) -> None:
     figure = axis.figure
     box = axis.get_position()
     width = figure.get_size_inches()[0] * MM_PER_INCH
+    height = figure.get_size_inches()[1] * POINTS_PER_INCH
     figure.text(
         box.x0 - shift / width,
-        box.y1,
+        box.y1 + rise / height,
         letter,
         fontsize=SIZE_LETTER,
         fontweight="bold",

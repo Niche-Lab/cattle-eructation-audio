@@ -23,10 +23,20 @@ import inference  # noqa: E402
 
 CONFIG = dataloader.load_config(ROOT / "config.yaml")
 RATE = CONFIG["data"]["rate"]
-# the columns of a label-set file of the release, written out so that a change
-# of the code cannot move them; the Infer files have no audio
-COLUMNS_FILE = ["id", "trial", "animal", "sex", "time_realworld", "type"]
-COLUMNS_FILE += ["window", "event", "confidence_score", "audio"]
+# the columns of a label-set file and of an Infer file of the release, written
+# out so that a change of the code cannot move them
+COLUMNS_HEAD = ["id", "trial", "animal", "sex", "time_realworld"]
+COLUMNS_LABEL = [*COLUMNS_HEAD, "type", "event", "audio"]
+COLUMNS_INFER = [*COLUMNS_HEAD, "event", "confidence_score", "audio"]
+# the seconds of sound of the three windows that write_release writes
+LENGTHS = {"SetRef-000001": 20.0, "Set24-000001": 21.5, "Set26-000001": 60.0}
+# the clock time of its four rows: Set24-000002 repeats the window SetRef-000001
+CLOCKS = {
+    "SetRef-000001": "2024-05-11 04:18:34",
+    "Set24-000001": "2024-05-11 05:00:00",
+    "Set24-000002": "2024-05-11 04:18:34",
+    "Set26-000001": "2026-06-03 10:00:00",
+}
 
 
 def test_figure_3_names_three_types_and_cuts_a_panel_at_the_window_edge() -> None:
@@ -161,67 +171,126 @@ def test_balance_reference_spreads_setref() -> None:
     assert sorted(pd.Series(folds).value_counts().tolist()) == [2] * 6
 
 
+def encode_sound(seconds: float, rate: int = RATE, channels: int = 1) -> bytes:
+    """
+    Give the FLAC bytes of quiet noise of one length.
+    """
+    count = round(seconds * rate)
+    noise = np.random.default_rng(0).normal(0.0, 0.01, (count, channels))
+    buffer = io.BytesIO()
+    sf.write(buffer, noise.astype("float32"), rate, format="FLAC", subtype="PCM_16")
+    return buffer.getvalue()
+
+
 def write_release(path_release: Path) -> dict:
     """
     Write three small label-set files in the columns of the release and give the settings.
     """
-    buffer = io.BytesIO()
-    sf.write(buffer, np.zeros(RATE, dtype=np.float32), RATE, format="FLAC")
     rows = [
-        ("SetRef-000001", "c3204", "window_burp", "SetRef-000001", [0.0, 20.0]),
-        ("SetRef-000002", "c3204", "burp_labeled", "SetRef-000001", [3.0, 4.5]),
-        ("Set24-000001", "c3204", "window_burp", "Set24-000001", [0.0, 21.5]),
-        ("Set24-000002", "c3204", "burp_labeled", "Set24-000001", [7.25, 8.0]),
-        ("Set24-000003", "c3204", "burp_labeled", "SetRef-000001", [12.5, 13.75]),
-        ("Set24-000004", "c3204", "burp_labeled", "Set24-999999", [1.0, 2.0]),
-        ("Set26-000001", "240N", "window_background", "Set26-000001", [0.0, 60.0]),
+        ("SetRef-000001", "c3204", [[3.0, 4.5]]),
+        ("Set24-000001", "c3204", [[7.25, 8.0]]),
+        ("Set24-000002", "c3204", [[12.5, 13.75]]),
+        ("Set26-000001", "240N", []),
     ]
-    table = pd.DataFrame(rows, columns=["id", "animal", "type", "window", "event"])
+    table = pd.DataFrame(rows, columns=["id", "animal", "event"])
     table["trial"] = np.where(table["animal"] == "240N", "Trial26", "Trial24")
     table["sex"] = np.where(table["animal"] == "240N", "Steer", "Heifer")
-    table["time_realworld"] = pd.Timestamp("2024-05-11 04:18:34")
-    table["confidence_score"] = np.nan
-    is_window = table["type"].isin(dataloader.TYPES_WINDOW)
+    table["time_realworld"] = pd.to_datetime(table["id"].map(CLOCKS))
+    has_event = table["event"].str.len() > 0
+    table["type"] = np.where(has_event, "window_burp", "window_background")
     table["audio"] = [
-        {"bytes": buffer.getvalue(), "path": f"{name}.flac"} if has_sound else None
-        for name, has_sound in zip(table["id"], is_window)
+        {"bytes": encode_sound(LENGTHS.get(name, 20.0)), "path": f"{name}.flac"}
+        for name in table["id"]
     ]
     (path_release / "data").mkdir(parents=True)
     for name in CONFIG["data"]["label_sets"]:
         rows_file = table[table["id"].str.startswith(f"{name}-")]
-        rows_file[COLUMNS_FILE].to_parquet(path_release / "data" / f"{name}.parquet")
+        rows_file[COLUMNS_LABEL].to_parquet(path_release / "data" / f"{name}.parquet")
     overrides = {"data.local_dir": str(path_release), "data.cache": str(path_release)}
     return dataloader.load_config(ROOT / "config.yaml", overrides)
 
 
-def test_events_join_their_window_by_its_id_across_files(tmp_path: Path) -> None:
+def test_the_code_names_the_columns_of_the_release_files() -> None:
     """
-    An eructation joins the window it names, in its own file or in another one.
+    The column lists of the code are those of the label-set files and of the Infer files.
+    """
+    assert dataloader.COLUMNS_LABEL == COLUMNS_LABEL
+    assert dataloader.COLUMNS_INFER == COLUMNS_INFER
+    assert dataloader.COLUMNS_RECORDING == [*COLUMNS_HEAD, "duration_s"]
+
+
+def test_an_eructation_has_the_label_set_of_its_file(tmp_path: Path) -> None:
+    """
+    A row gives one eructation per pair of its event, and the file names its label set.
     """
     release = dataloader.Release(write_release(tmp_path))
     events = release.events.set_index("id")
-    assert events["window"].to_dict() == {
-        "SetRef-000002": "SetRef-000001",
-        "Set24-000002": "Set24-000001",
-        "Set24-000003": "SetRef-000001",
+    assert events["label_set"].to_dict() == {
+        "SetRef-000001-01": "SetRef",
+        "Set24-000001-01": "Set24",
+        "Set24-000002-01": "Set24",
     }
-    assert events.loc["Set24-000003", "label_set"] == "Set24"
-    places = events.loc["Set24-000003", ["start_s", "end_s"]].tolist()
+    places = events.loc["Set24-000002-01", ["start_s", "end_s"]].tolist()
     assert places == [12.5, 13.75]
-    windows = release.windows.set_index("id")
-    assert windows["duration_s"].to_dict() == {
-        "SetRef-000001": 20.0,
-        "Set24-000001": 21.5,
-        "Set26-000001": 60.0,
-    }
-    assert "recording" not in release.rows.columns
+    assert events.loc["Set24-000002-01", "animal"] == "c3204"
+    onset = events.loc["Set24-000002-01", "time_realworld"]
+    assert onset == pd.Timestamp("2024-05-11 04:18:46.500")
+    assert "label_set" not in release.rows.columns
 
 
-def test_a_window_of_another_file_trains_the_set_of_its_eructation(
+def test_a_twin_row_gives_its_eructations_to_the_window_it_repeats(
     tmp_path: Path,
 ) -> None:
     """
-    Model_Set24 learns the SetRef window that holds a Set24 eructation, not its SetRef label.
+    A Set24 row with the animal and the clock time of a SetRef row is no window of its own.
+    """
+    release = dataloader.Release(write_release(tmp_path))
+    assert release.twins == {"Set24-000002": "SetRef-000001"}
+    assert release.events["window"].tolist() == [
+        "SetRef-000001",
+        "Set24-000001",
+        "SetRef-000001",
+    ]
+    assert release.windows["id"].tolist() == list(LENGTHS)
+    assert sorted(release.sounds) == sorted(LENGTHS)
+    assert len(release.rows) == 4
+
+
+def test_find_twins_matches_animal_and_clock_time_across_files() -> None:
+    """
+    Rows of one file, of another animal, or without a clock time are no twins.
+    """
+    clock = pd.Timestamp("2024-05-11 04:18:34")
+    rows = pd.DataFrame(
+        {
+            "id": ["a1", "a2", "b1", "b2", "b3", "c1", "c2"],
+            "animal": ["c1", "c1", "c1", "c2", "c1", "c1", "c3"],
+            "time_realworld": [clock, clock, clock, clock, pd.NaT, clock, pd.NaT],
+            "file": ["SetRef", "SetRef", "Set24", "Set24", "Set24", "Set26", "Set26"],
+        }
+    )
+    assert dataloader.find_twins(rows) == {"b1": "a1", "c1": "a1"}
+    assert dataloader.find_twins(rows[rows["file"] == "SetRef"]) == {}
+
+
+def test_a_window_is_as_long_as_its_sound(tmp_path: Path) -> None:
+    """
+    The length of a window is read from the header of its FLAC, and its kind from type.
+    """
+    release = dataloader.Release(write_release(tmp_path))
+    windows = release.windows.set_index("id")
+    assert windows["duration_s"].to_dict() == LENGTHS
+    assert windows["kind_source"].tolist() == ["with", "with", "without"]
+    assert "event" not in windows.columns
+    sound = {"bytes": encode_sound(1.5, rate=16000, channels=2)}
+    assert dataloader.measure_duration(sound) == 1.5
+
+
+def test_a_window_of_setref_trains_the_set_of_each_of_its_eructations(
+    tmp_path: Path,
+) -> None:
+    """
+    Model_Set24 learns the Set24 eructation of a SetRef window and cuts out its SetRef one.
     """
     config = write_release(tmp_path)
     tables = dataloader.build_tables(dataloader.Release(config), "Set24", config)
@@ -235,29 +304,283 @@ def test_a_window_of_another_file_trains_the_set_of_its_eructation(
     assert tables["gaps"].to_dict("records") == [
         {"uri": "SetRef-000001", "start_s": 3.0, "end_s": 4.5}
     ]
+    assert len(tables["events_all"]) == 3
 
 
-def test_detection_rows_keep_the_sound_file_and_the_seconds_in_it(
+def test_unpack_events_gives_one_row_per_event() -> None:
+    """
+    Each pair of event becomes a row with its window, its number and its own values.
+    """
+    rows = pd.DataFrame(
+        {
+            "id": ["Infer-000001", "Infer-000002", "Infer-000003"],
+            "animal": ["c1", "c1", "c2"],
+            "time_realworld": pd.to_datetime(["2026-06-03 10:00:00"] * 3),
+            "event": [[[9.68, 10.32]], [], [[1.0, 1.5], [22.48, 23.44]]],
+            "confidence_score": [[0.9995], [], [0.5, 0.75]],
+        }
+    )
+    events = dataloader.unpack_events(rows)
+    assert events["id"].tolist() == [
+        "Infer-000001-01",
+        "Infer-000003-01",
+        "Infer-000003-02",
+    ]
+    assert events["window"].tolist() == ["Infer-000001"] + ["Infer-000003"] * 2
+    assert events["animal"].tolist() == ["c1", "c2", "c2"]
+    assert events[["start_s", "end_s"]].to_numpy().tolist() == [
+        [9.68, 10.32],
+        [1.0, 1.5],
+        [22.48, 23.44],
+    ]
+    assert events["confidence_score"].tolist() == [0.9995, 0.5, 0.75]
+    clocks = events["time_realworld"].dt.strftime("%H:%M:%S.%f").str[:-3].tolist()
+    assert clocks == ["10:00:09.680", "10:00:01.000", "10:00:22.480"]
+    assert "event" not in events.columns
+    assert dataloader.unpack_events(rows.iloc[[1]]).empty
+
+
+def test_unpack_events_reads_the_cells_of_a_parquet_file(tmp_path: Path) -> None:
+    """
+    The lists read back from Parquet, which are arrays, unpack like the lists written.
+    """
+    rows = pd.DataFrame(
+        {
+            "id": ["w1", "w2"],
+            "event": [[[3.0, 4.5], [12.5, 13.75]], []],
+            "confidence_score": [[0.5, 0.75], []],
+        }
+    )
+    rows.to_parquet(tmp_path / "rows.parquet")
+    events = dataloader.unpack_events(pd.read_parquet(tmp_path / "rows.parquet"))
+    assert events["id"].tolist() == ["w1-01", "w1-02"]
+    assert events["end_s"].tolist() == [4.5, 13.75]
+    assert events["confidence_score"].tolist() == [0.5, 0.75]
+
+
+def test_unpack_events_refuses_rows_that_do_not_hold_their_events() -> None:
+    """
+    A flat [onset, offset] of the one-row-per-event form and a short confidence_score raise.
+    """
+    flat = pd.DataFrame({"id": ["w1"], "event": [[10.85, 12.86]]})
+    with pytest.raises(ValueError, match="event must hold"):
+        dataloader.unpack_events(flat)
+    short = pd.DataFrame({"id": ["w1"], "event": [[[1.0, 2.0], [3.0, 4.0]]]})
+    short["confidence_score"] = [[0.5]]
+    with pytest.raises(ValueError, match="confidence_score must hold one value"):
+        dataloader.unpack_events(short)
+    with pytest.raises(ValueError, match="event must hold"):
+        dataloader.unpack_events(pd.DataFrame({"id": ["w1"], "event": [None]}))
+
+
+def test_pack_events_writes_what_unpack_events_reads() -> None:
+    """
+    The cell holds the events in s from the start of the window, rounded to 10 ms.
+    """
+    starts, ends = np.array([258.081, 262.5]), np.array([258.562, 263.0])
+    cell = dataloader.pack_events(starts, ends, 248.32)
+    assert cell == [[9.76, 10.24], [14.18, 14.68]]
+    assert dataloader.pack_events([], []) == []
+    events = dataloader.unpack_events(pd.DataFrame({"id": ["w1"], "event": [cell]}))
+    assert (events["start_s"] + 248.32).round(2).tolist() == [258.08, 262.5]
+
+
+def test_merge_spans_centers_each_detection_and_merges_the_overlaps() -> None:
+    """
+    A detection sits at the center of 20 s; spans that overlap or touch become one window.
+    """
+    starts = np.array([100.0, 105.0, 200.0, 220.5, 300.0])
+    ends = np.array([101.0, 106.0, 201.0, 220.5, 301.0])
+    windows = inference.merge_spans(starts, ends, 3600.0, 20.0, RATE)
+    assert windows == [
+        (90.5, 115.5, [0, 1]),
+        (190.5, 230.5, [2, 3]),
+        (290.5, 310.5, [4]),
+    ]
+    assert inference.merge_spans(starts[:0], ends[:0], 3600.0, 20.0, RATE) == []
+    moments = np.array([10.0, 30.01])
+    apart = inference.merge_spans(moments, moments, 3600.0, 20.0, RATE)
+    assert [window[2] for window in apart] == [[0], [1]]
+
+
+def test_merge_spans_keeps_a_window_inside_its_sound_file() -> None:
+    """
+    A span that would leave the file is moved inside it, and a short file is one window.
+    """
+    starts, ends = np.array([2.0, 3596.0]), np.array([3.0, 3597.0])
+    windows = inference.merge_spans(starts, ends, 3600.07, 20.0, RATE)
+    assert windows == [(0.0, 20.0, [0]), (3580.07, 3600.07, [1])]
+    short = inference.merge_spans(np.array([5.0]), np.array([6.0]), 12.0, 20.0, RATE)
+    assert short == [(0.0, 12.0, [0])]
+
+
+def test_merge_spans_rounds_a_window_to_whole_samples() -> None:
+    """
+    The two ends of a window fall on samples of the release rate.
+    """
+    starts, ends = np.array([100.00003]), np.array([100.50008])
+    ((start, end, _),) = inference.merge_spans(starts, ends, 3600.0, 20.0, RATE)
+    assert (start, end) == (90.25, 110.25)
+    assert start * RATE == round(start * RATE)
+
+
+def test_windows_of_a_sound_file_have_the_columns_of_the_infer_files(
     tmp_path: Path,
 ) -> None:
     """
-    A detection row has the release columns; window names its sound file, event its seconds.
+    A row is a window with its detections in s from its start, its clock time and its FLAC.
     """
+    path_sound = tmp_path / "rec_a.wav"
+    sf.write(path_sound, np.zeros((16000 * 90, 2), dtype="float32"), 16000)
     path_clock = tmp_path / "clock.csv"
-    path_clock.write_text("window,time_start\nrec_a,2026-06-03 10:00:00\n")
+    path_clock.write_text("sound,time_start\nrec_a,2026-06-03 10:00:00\n")
     args = SimpleNamespace(trial="Trial26", animal="240N", sex="Steer")
     args.clock = path_clock
-    rows = [("rec_a", 61.204, 62.0, 0.91234), ("rec_b", 5.0, 5.5, 0.5)]
-    table = inference.format_detections(rows, args)
-    assert list(table.columns) == COLUMNS_FILE[:-1]
-    assert table["type"].unique().tolist() == ["burp_inference"]
-    assert table["window"].tolist() == ["rec_a", "rec_b"]
-    assert table["event"].tolist() == [[61.2, 62.0], [5.0, 5.5]]
-    assert table["time_realworld"].iloc[0] == pd.Timestamp("2026-06-03 10:01:01.200")
+    spans = np.array([[1.0, 1.6], [30.0, 31.0], [44.9, 45.9], [88.0, 89.5]])
+    scores = np.array([0.91234, 0.5, 0.6, 0.7])
+    rows = inference.cut_windows(path_sound, spans, scores, 90.0, CONFIG)
+    windows = pd.DataFrame(rows, columns=inference.COLUMNS_CUT)
+    table = inference.format_windows(windows, args)
+    assert list(table.columns) == COLUMNS_INFER
+    assert table["id"].tolist() == ["Infer-000001", "Infer-000002", "Infer-000003"]
+    assert table["event"].tolist() == [
+        [[1.0, 1.6]],
+        [[9.5, 10.5], [24.4, 25.4]],
+        [[18.0, 19.5]],
+    ]
+    assert table["confidence_score"].tolist() == [[0.9123], [0.5, 0.6], [0.7]]
+    assert table["animal"].unique().tolist() == ["240N"]
+    clocks = table["time_realworld"].dt.strftime("%H:%M:%S.%f").str[:-3].tolist()
+    assert clocks == ["10:00:00.000", "10:00:20.500", "10:01:10.000"]
+    places = inference.list_places(windows, table).to_dict("records")
+    assert places[1] == {
+        "id": "Infer-000002",
+        "sound": "rec_a",
+        "start_s": 20.5,
+        "end_s": 55.4,
+    }
+    lengths = []
+    for sound in table["audio"]:
+        facts = sf.info(io.BytesIO(sound["bytes"]))
+        assert (facts.samplerate, facts.channels, facts.subtype) == (RATE, 1, "PCM_16")
+        lengths.append(round(facts.duration, 3))
+    assert lengths == [20.0, 34.9, 20.0]
+    assert table["audio"].str["path"].tolist()[0] == "Infer-000001.flac"
+    args.clock = None
+    assert inference.format_windows(windows, args)["time_realworld"].isna().all()
+
+
+def test_windows_are_written_with_the_types_of_the_infer_files(
+    tmp_path: Path,
+) -> None:
+    """
+    The Parquet file reads back as windows whose detections unpack, also without a row.
+    """
+    path_sound = tmp_path / "rec.flac"
+    samples = np.random.default_rng(0).normal(0.0, 0.1, RATE * 30)
+    sf.write(path_sound, samples.astype("float32"), RATE, subtype="PCM_16")
+    blank = SimpleNamespace(trial="", animal="", sex="", clock=None)
+    spans, scores = np.array([[12.0, 13.0]]), np.array([0.8])
+    rows = inference.cut_windows(path_sound, spans, scores, 30.0, CONFIG)
+    windows = pd.DataFrame(rows, columns=inference.COLUMNS_CUT)
+    path_out = tmp_path / "out" / "rows.parquet"
+    inference.write_windows(inference.format_windows(windows, blank), path_out)
+    back = pd.read_parquet(path_out)
+    assert list(back.columns) == COLUMNS_INFER
+    detections = dataloader.unpack_events(back.drop(columns="audio"))
+    assert detections[["start_s", "end_s"]].to_numpy().tolist() == [[9.5, 10.5]]
+    assert detections["confidence_score"].tolist() == [0.8]
+    kept, _ = sf.read(io.BytesIO(back["audio"].iloc[0]["bytes"]), dtype="int16")
+    source, _ = sf.read(path_sound, dtype="int16")
+    assert np.array_equal(kept, source[round(2.5 * RATE) : round(22.5 * RATE)])
+    path_none = tmp_path / "none.parquet"
+    inference.write_windows(inference.format_windows(windows[:0], blank), path_none)
+    empty = pd.read_parquet(path_none)
+    assert (len(empty), list(empty.columns)) == (0, COLUMNS_INFER)
+
+
+def test_recordings_of_inference_have_the_columns_of_recordings(
+    tmp_path: Path,
+) -> None:
+    """
+    The table of the sound files has the Recordings columns, the clock time and the name.
+    """
+    path_clock = tmp_path / "clock.csv"
+    path_clock.write_text("sound,time_start\nrec_a,2026-06-03 10:00:00\n")
+    args = SimpleNamespace(trial="Trial26", animal="240N", sex="Steer")
+    args.clock = path_clock
+    table = inference.format_recordings([("rec_a", 3600.074), ("rec_b", 12.0)], args)
+    assert list(table.columns) == [*dataloader.COLUMNS_RECORDING, "sound"]
+    assert table["id"].tolist() == ["Recording-000001", "Recording-000002"]
+    assert table["duration_s"].tolist() == [3600.07, 12.0]
+    assert table["time_realworld"].iloc[0] == pd.Timestamp("2026-06-03 10:00:00")
     assert pd.isna(table["time_realworld"].iloc[1])
-    places = dataloader.locate_detections(table)
-    assert places["sound"].tolist() == ["rec_a", "rec_b"]
-    assert places[["start_s", "end_s"]].to_numpy().tolist() == table["event"].tolist()
+
+
+def test_figure_4_divides_the_detections_by_the_time_recorded() -> None:
+    """
+    A recording is cut at the clock hours, and an hour counts when it is recorded in full.
+    """
+    starts = ["2024-05-11 09:30:00", "2024-05-11 10:30:00", "2024-05-11 10:00:00"]
+    recordings = pd.DataFrame(
+        {
+            "trial": "Trial24",
+            "animal": ["c1", "c1", "c2"],
+            "time_realworld": pd.to_datetime(starts),
+            "duration_s": [3600.0, 3600.0, 3600.0],
+        }
+    )
+    pieces = figure_4.spread_hours(recordings)
+    assert pieces.groupby(["animal", "hour"])["recorded_s"].sum().to_dict() == {
+        ("c1", 9): 1800.0,
+        ("c1", 10): 3600.0,
+        ("c1", 11): 1800.0,
+        ("c2", 10): 3600.0,
+    }
+    clocks = ["09:45:00", "10:10:00", "10:20:00", "10:59:59", "11:05:00", "10:30:00"]
+    detections = pd.DataFrame(
+        {
+            "trial": "Trial24",
+            "animal": ["c1"] * 5 + ["c2"],
+            "time_realworld": pd.to_datetime([f"2024-05-11 {c}" for c in clocks]),
+        }
+    )
+    table = figure_4.average_hours(detections, recordings)
+    assert table[["trial", "hour", "animals"]].to_dict("records") == [
+        {"trial": "Trial24", "hour": 10, "animals": 2}
+    ]
+    assert table["mean_per_h"].iloc[0] == 2.0
+
+
+def test_figure_4_reads_the_clock_time_of_a_detection_from_its_window(
+    tmp_path: Path,
+) -> None:
+    """
+    The clock time of a detection is the clock time of its window plus its onset.
+    """
+    clocks = ["2024-05-11 09:59:55", "2024-05-11 12:00:00"]
+    table = pd.DataFrame(
+        {
+            "id": ["Infer24-000001", "Infer24-000002"],
+            "trial": "Trial24",
+            "animal": "c1",
+            "sex": "Heifer",
+            "time_realworld": pd.to_datetime(clocks),
+            "event": [[[1.0, 1.5], [9.68, 10.32]], [[9.5, 10.5]]],
+            "confidence_score": [[0.9, 0.8], [0.7]],
+            "audio": [{"bytes": b"not read", "path": "a.flac"}] * 2,
+        }
+    )
+    (tmp_path / "data").mkdir()
+    table[COLUMNS_INFER].to_parquet(tmp_path / "data" / "Infer24.parquet")
+    overrides = {"data.local_dir": str(tmp_path)}
+    config = dataloader.load_config(ROOT / "config.yaml", overrides)
+    config["data"]["infer_files"] = ["Infer24"]
+    detections = figure_4.read_detections(config)
+    assert "audio" not in detections.columns
+    assert detections["time_realworld"].dt.hour.tolist() == [9, 10, 12]
+    onset = detections["time_realworld"].iloc[1]
+    assert onset == pd.Timestamp("2024-05-11 10:00:04.68")
 
 
 def test_label_steps_marks_half_covered_steps() -> None:

@@ -2,7 +2,10 @@
 Figure 5: the three acoustic features on one eructation, in one band F.
 
 Before running:
-    The release (Hub or --local-dir).
+    The release (Hub or --local-dir). figures.feature_example names one
+    eructation by the id of its release row, a hyphen and its 2-digit number
+    in that row in order of onset: Set24-001222-01 is the first eructation of
+    the row Set24-001222 of Set24.parquet.
 
 Goal:
     Show level above the quiet level, energy share and periodic frames of
@@ -66,7 +69,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--example", "-e", type=str,
         default=None,
-        help="release id of the eructation (default figures.feature_example)",
+        help="eructation as <row id>-<number> (default figures.feature_example)",
     )
     p.add_argument(
         "--out", "-o", type=Path,

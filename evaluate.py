@@ -1310,7 +1310,7 @@ def pick_typical(path_embedding: Path) -> list:
 
     Example:
         >>> pick_typical(Path("out/embedding.parquet"))[0]
-        ('SetRef-000123', 'typical SetRef')
+        ('SetRef-000123-01', 'typical SetRef')
     """
     if not path_embedding.exists():
         return []

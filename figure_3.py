@@ -5,19 +5,21 @@ Before running:
     The release (Hub or --local-dir). figures.type_examples of config.yaml
     names each eructation by its animal and the clock time of its onset
     (time_realworld) and gives its segments (s from the onset). The release
-    rows of the first example, a window and the eructation it holds:
-                 id animal          time_realworld          type  \
-    0  Set24-002271  c3218 2024-05-11 04:18:21.260   window_burp
-    1  Set24-002272  c3218 2024-05-11 04:18:34.240  burp_labeled
-             window           event
-    0  Set24-002271    [0.0, 20.43]
-    1  Set24-002271  [12.98, 14.78]
-    The sound of each panel is cut from the reviewed window that holds the
-    eructation.
+    row of the first example, the window that holds the eructation:
+                    id animal          time_realworld         type  \
+    1533  Set24-001222  c3218 2024-05-11 04:18:21.260  window_burp
+                     event
+    1533  [[12.98, 14.78]]
+    time_realworld of a row is the clock time at the start of the window, and
+    event is in s from that start: this eructation starts 12.98 s later, at
+    04:18:34.24. The sound of each panel is cut from the reviewed window that
+    holds the eructation.
 
 Goal:
     One row of three panels on the same time and frequency scales: both
-    segments, the first segment alone, the second segment alone.
+    segments, the first segment alone, the second segment alone. In an
+    example with low_hertz, a white arrow left of the onset points at the
+    energy below that frequency.
 
 Outcome:
     <out>/figures/figure_3.pdf and .png, and one printed line per panel with
@@ -27,9 +29,9 @@ Outcome:
 Example:
     $ python figure_3.py \
         --config config.yaml
-    a Trial24 c3218 Heifer 2024-05-11 04:18:34, window Set24-002271: 3.00 of 3.00 s
-    b Trial26 269N Steer 2026-07-05 18:47:31, window Set26-002147: 3.00 of 3.00 s
-    c Trial24 c3217 Heifer 2024-05-13 07:07:35, window Set24-002075: 3.00 of 3.00 s
+    a Trial24 c3218 Heifer 2024-05-11 04:18:34, window Set24-001222: 3.00 of 3.00 s
+    b Trial26 269N Steer 2026-07-05 18:47:31, window Set26-001206: 3.00 of 3.00 s
+    c Trial24 c3217 Heifer 2024-05-13 07:07:35, window Set24-001109: 3.00 of 3.00 s
     wrote out/figures/figure_3.pdf
 """
 
@@ -65,6 +67,13 @@ BAR_HERTZ = 2300.0
 # the lines at the two ends of an eructation stop this far below the bar, so
 # they do not cross the names of the segments (mel bands)
 GAP_BANDS = 6.0
+# the gap between a panel and its title (pt); the panel letter stands on the
+# line of the title
+PAD_TITLE = 3.0
+# the arrow at the low-frequency energy of an example with low_hertz: its
+# length and the gap between its tip and the onset line (s)
+ARROW_S = 0.26
+ARROW_GAP_S = 0.04
 
 
 def parse_args() -> argparse.Namespace:
@@ -96,7 +105,7 @@ def main() -> None:
     Example:
         $ python figure_3.py \
             --config config.yaml
-        a Trial24 c3218 Heifer 2024-05-11 04:18:34, window Set24-002271: 3.00 of 3.00 s
+        a Trial24 c3218 Heifer 2024-05-11 04:18:34, window Set24-001222: 3.00 of 3.00 s
         wrote out/figures/figure_3.pdf
     """
     args = parse_args()
@@ -121,12 +130,12 @@ def find_examples(release: Release, examples: list, span_s: float) -> pd.DataFra
     Arguments:
         release: the release (events and windows).
         examples: figures.type_examples: type, animal, time_realworld (clock
-            time of the onset) and segments.
+            time of the onset), segments and, where given, low_hertz.
         span_s: length of a panel (s), centered on the eructation.
 
     Returns:
         One row per example, in the order of the panels: type, segments,
-        trial, animal, sex, time_realworld (the onset), window, start_s and
+        low_hertz (empty in an example without it), trial, animal, sex, time_realworld (the onset), window, start_s and
         end_s (the eructation, s in the window), origin_s (where the panel
         starts, s in the window) and begin_s and stop_s (the part of the
         panel that the window holds). An example that is not in the release
@@ -136,9 +145,9 @@ def find_examples(release: Release, examples: list, span_s: float) -> pd.DataFra
         >>> table = find_examples(release, config["figures"]["type_examples"], 3.0)
         >>> table[["animal", "window", "start_s", "origin_s", "begin_s"]].head(3)
           animal        window  start_s  origin_s  begin_s
-        0  c3218  Set24-002271    12.98    12.380   12.380
-        1   269N  Set26-002147    10.63     9.415    9.415
-        2  c3217  Set24-002075    12.77    11.675   11.675
+        0  c3218  Set24-001222    12.98    12.380   12.380
+        1   269N  Set26-001206    10.63     9.415    9.415
+        2  c3217  Set24-001109    12.77    11.675   11.675
     """
     events = release.events
     lengths = release.windows.set_index("id")["duration_s"]
@@ -155,6 +164,7 @@ def find_examples(release: Release, examples: list, span_s: float) -> pd.DataFra
         burp = found.iloc[0]
         origin_s = (burp["start_s"] + burp["end_s"]) / 2 - span_s / 2
         row = {"type": example["type"], "segments": example["segments"]}
+        row["low_hertz"] = example.get("low_hertz")
         row |= {name: burp[name] for name in names}
         row |= {
             "origin_s": origin_s,
@@ -181,7 +191,7 @@ def describe_example(letter: str, burp: tuple, span_s: float) -> str:
 
     Example:
         >>> describe_example("a", next(table.itertuples()), 3.0)
-        'a Trial24 c3218 Heifer 2024-05-11 04:18:34, window Set24-002271: 3.00 of 3.00 s'
+        'a Trial24 c3218 Heifer 2024-05-11 04:18:34, window Set24-001222: 3.00 of 3.00 s'
     """
     clock = burp.time_realworld.strftime("%Y-%m-%d %H:%M:%S")
     shown_s = burp.stop_s - burp.begin_s
@@ -213,9 +223,9 @@ def draw_figure(
     Example:
         >>> table[["type", "window", "origin_s"]].head(3)
                            type        window  origin_s
-        0         Both segments  Set24-002271    12.380
-        1   First segment alone  Set26-002147     9.415
-        2  Second segment alone  Set24-002075    11.675
+        0         Both segments  Set24-001222    12.380
+        1   First segment alone  Set26-001206     9.415
+        2  Second segment alone  Set24-001109    11.675
         >>> len(draw_figure(table, release, 8000, 3.0).axes)
         3
     """
@@ -230,8 +240,8 @@ def draw_figure(
     figure.subplots_adjust(left=0.07, right=0.985, top=0.88, bottom=0.17)
     for axis, letter, burp in zip(axes, LETTERS, table.itertuples()):
         draw_panel(axis, burp, release.audio(burp.window), rate, span_s)
-        mark_panel(axis, letter)
-        axis.set_title(burp.type, fontsize=SIZE_TEXT, pad=3)
+        mark_panel(axis, letter, rise=PAD_TITLE)
+        axis.set_title(burp.type, fontsize=SIZE_TEXT, pad=PAD_TITLE)
     axes[0].set_yticks([place_height(hertz) for hertz in TICKS], list(TICKS.values()))
     axes[0].set_ylabel("Frequency (Hz)")
     axes[0].set_xticks(range(round(span_s) + 1))
@@ -243,7 +253,7 @@ def draw_panel(
     axis: plt.Axes, burp: tuple, samples: np.ndarray, rate: int, span_s: float
 ) -> None:
     """
-    Draw one eructation: its mel-spectrogram, its two ends and its segments.
+    Draw one eructation: its mel-spectrogram, its two ends, its segments and its arrow.
 
     Arguments:
         axis: the panel.
@@ -291,6 +301,22 @@ def draw_panel(
             color="white",
             fontsize=SIZE_SMALL,
             fontweight="bold",
+        )
+    if pd.notna(burp.low_hertz):
+        tip = onset - ARROW_GAP_S
+        level = place_height(burp.low_hertz) / 2
+        axis.annotate(
+            "",
+            xy=(tip, level),
+            xytext=(tip - ARROW_S, level),
+            arrowprops={
+                "arrowstyle": "-|>",
+                "color": "white",
+                "linewidth": 1.2,
+                "mutation_scale": 8,
+                "shrinkA": 0,
+                "shrinkB": 0,
+            },
         )
     axis.set_xlim(0.0, span_s)
     axis.set_ylim(0.0, BANDS_MEL)

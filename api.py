@@ -5,21 +5,26 @@ Before running:
     The .venv has the `api` extra of pyproject.toml (fastapi, uvicorn). Every
     path in a request is a path on the machine of the server; in the Docker
     image that is a path inside the mounted data folder. An annotation file is
-    a Parquet file with the columns of the release (sex, time_realworld and
-    confidence_score are left out below) and, optionally, split:
-                  id    trial animal          type         window  \
-    0  SetRef-000001  Trial24   c2K4   window_burp  SetRef-000001
-    1  SetRef-000002  Trial24   c2K4  burp_labeled  SetRef-000001
-    2  SetRef-000003  Trial24   c2K4   window_burp  SetRef-000003
-                event                  audio
-    0    [0.0, 20.04]  {'bytes': b'fLaC...'}
-    1  [10.85, 12.86]                   None
-    2    [0.0, 20.79]  {'bytes': b'fLaC...'}
-    A window row names itself in window and carries the sound; an eructation
-    row names the window that holds it, and its event is in s from the start
-    of that window. An eructation whose window is not a row of the file is
-    left out. /detect reads your own sound files: the one-hour recordings of
-    the two trials are not part of the release.
+    a Parquet file with the columns of a label-set file of the release, one
+    row per window (sex and time_realworld are left out below):
+                   id    trial animal         type  \
+    10  SetRef-000011  Trial24   c2K4  window_burp
+    11  SetRef-000012  Trial24   c2K4  window_burp
+    12  SetRef-000013  Trial24   c2K4  window_burp
+                                 event                  audio
+    10                [[13.46, 14.45]]  {'bytes': b'fLaC...'}
+    11                [[26.11, 26.57]]  {'bytes': b'fLaC...'}
+    12  [[3.39, 5.62], [24.93, 26.26]]  {'bytes': b'fLaC...'}
+    A row is a window with its sound: type is window_burp or
+    window_background, and event lists the onset and offset of each
+    eructation in s from the start of the window (an empty list for a window
+    without eructation). Every eructation of the file is a label of the
+    detector: one file is one label set. The file may add split (train, val
+    or test) for /train. The argument weights of /train names the weights
+    that the training starts from: SSLAM (the default, the pre-trained SSLAM
+    backbone), Model_SetAll (the released detector) or the path of a
+    checkpoint of train.py or of /train. /detect reads your own sound files:
+    the one-hour recordings of the two trials are not part of the release.
     Environment: ERUCTATION_WEIGHTS names a local file that stands for
     Model_SetAll in place of the download, ERUCTATION_CONFIG another settings
     file, ERUCTATION_DEVICE the torch device (default cuda when there is one).
@@ -32,16 +37,23 @@ Goal:
 
 Outcome:
     GET /info, POST /train, POST /eval and POST /detect answer in JSON. /detect
-    gives one row per detection in the columns of Infer24 and Infer26; window
-    names the sound file and event is in s from the start of that file:
-                 id trial animal sex time_realworld            type window  \
-    0  Infer-000001                             NaT  burp_inference    rec
-    1  Infer-000002                             NaT  burp_inference    rec
-    2  Infer-000003                             NaT  burp_inference    rec
-                  event  confidence_score
-    0  [258.08, 258.56]            0.7377
-    1  [447.04, 447.68]            0.9597
-    2   [544.8, 545.28]            0.6769
+    gives one row per window cut around the detections, in the columns of
+    Infer24 and Infer26 without audio; event is in s from the start of the
+    window, and confidence_score has one value per detection:
+                 id trial animal sex time_realworld  \
+    0  Infer-000001                             NaT
+    1  Infer-000002                             NaT
+    2  Infer-000003                             NaT
+                                 event  confidence_score
+    0                  [[9.76, 10.24]]          [0.7377]
+    1  [[9.68, 10.32], [15.12, 15.76]]  [0.9597, 0.8012]
+    2                  [[9.76, 10.24]]          [0.6769]
+    The Parquet file of out holds the same rows with audio, the FLAC of each
+    window. places tells where each window lies in its sound file:
+                 id sound  start_s   end_s
+    0  Infer-000001   rec   248.32  268.32
+    1  Infer-000002   rec   437.36  462.88
+    2  Infer-000003   rec   535.04  555.04
 
 Example:
     $ python api.py \
@@ -79,22 +91,29 @@ from dataloader import (
     load_config,
     unpack_events,
 )
-from evaluate import detect_events, match_windows, measure_run
+from evaluate import match_windows, measure_run
 from inference import (
+    COLUMNS_CUT,
     SUFFIXES_AUDIO,
-    format_detections,
+    detect_windows,
+    format_windows,
+    list_places,
     list_recordings,
     load_detector,
     predict_recording,
+    write_windows,
 )
 from model import FrameDetector
 from train import train_model
 
 ROOT = Path(__file__).resolve().parent
 NAME_WEIGHTS = "Model_SetAll"
+# the weights that /train starts from by default: the pre-trained SSLAM backbone
+NAME_PRETRAINED = "SSLAM"
 # the detector of /train in config models; its label sets are the trials of the file
 NAME_MODEL = "annotations"
-COLUMNS_ANNOTATION = [*COLUMNS_LABEL, "audio"]
+# what an annotation file must hold: the columns of a label-set file
+COLUMNS_ANNOTATION = COLUMNS_LABEL
 # split_folds tests on FOLD_TEST, validates on the next fold and trains on the rest
 FOLD_TEST = 1
 FOLDS_SPLIT = {"test": 1, "val": 2, "train": 3}
@@ -151,12 +170,16 @@ class TrainRequest(BaseModel):
     The arguments of /train.
 
     Make it from the JSON body: `TrainRequest(annotations="/data/Set26.parquet")`.
+    `weights` names the weights that the training starts from: SSLAM (the
+    default), the pre-trained SSLAM backbone of sslam.repo; Model_SetAll, the
+    released detector; or the path of a checkpoint of train.py or of /train.
     `k` is the number of folds by animal when the file has no column split
     (default folds.count); `out` is the folder that receives the weights
     (default paths.runs/<file name> beside the annotation file).
     """
 
     model_config = ConfigDict(extra="forbid")
+    weights: str = NAME_PRETRAINED
     annotations: Path
     k: int | None = Field(default=None, ge=FOLDS_MIN, le=FOLDS_MAX)
     out: Path | None = None
@@ -232,7 +255,8 @@ def train_detector(request: TrainRequest) -> dict:
     Train a detector on an annotation file and score it on val and test.
 
     Arguments:
-        request: annotations, k and out.
+        request: weights (what the training starts from: SSLAM by default),
+            annotations, k and out.
 
     Returns:
         weights (path of the checkpoint), val and test (the scores of
@@ -241,14 +265,19 @@ def train_detector(request: TrainRequest) -> dict:
     Example:
         >>> train_detector(TrainRequest(annotations="/data/Set26.parquet"))["weights"]
         '/data/runs/Set26/checkpoints/best.pt'
+        >>> request = TrainRequest(weights="Model_SetAll", annotations="/data/Set26.parquet")
+        >>> train_detector(request)["weights"]
+        '/data/runs/Set26/checkpoints/best.pt'
     """
     config = load_settings()
     table = read_annotations(request.annotations)
     path_runs = request.annotations.parent / config["paths"]["runs"]
     path_run = check_path(request.out or path_runs / request.annotations.stem)
     count = request.k or config["folds"]["count"]
+    device = pick_device()
     with LOCK_MODEL:
-        return fit_detector(table, count, path_run, config, pick_device())
+        detector = load_start(request.weights, config, device)
+        return fit_detector(table, count, path_run, config, device, detector)
 
 
 @app.post("/eval")
@@ -283,42 +312,46 @@ def detect_eructations(request: DetectRequest) -> dict:
         request: weights, conf, audio and out.
 
     Returns:
-        recordings (number of sound files read) and count (number of
-        detections), out (the Parquet file, or None) and detections: one row
-        per detection in the columns of Infer24, from format_detections.
+        recordings (number of sound files read), windows (number of rows) and
+        count (number of detections), out (the Parquet file, or None),
+        detections (one row per window cut around the detections, in the
+        columns of Infer24 without audio, from inference.format_windows) and
+        places (id, sound, start_s and end_s of each window: its sound file
+        and its span in that file). The Parquet file holds the rows of
+        detections with audio.
 
     Example:
-        >>> detect_eructations(DetectRequest(audio="/data/rec.wav"))["detections"][0]
+        >>> answer = detect_eructations(DetectRequest(audio="/data/rec.wav"))
+        >>> answer["detections"][0]
         {'id': 'Infer-000001', 'trial': '', 'animal': '', 'sex': '',
-        'time_realworld': None, 'type': 'burp_inference', 'window': 'rec',
-        'event': [258.08, 258.56], 'confidence_score': 0.7377}
+        'time_realworld': None, 'event': [[9.76, 10.24]],
+        'confidence_score': [0.7377]}
+        >>> answer["places"][0]
+        {'id': 'Infer-000001', 'sound': 'rec', 'start_s': 248.32, 'end_s': 268.32}
     """
     config = set_threshold(load_settings(), request.conf)
     paths = find_recordings(request.audio)
     if request.out:
         check_path(request.out)
-    device, step_s = pick_device(), config["sslam"]["step_s"]
+    device = pick_device()
     rows = []
     with LOCK_MODEL:
         detector = load_weights(request.weights, config, device)
         for path in paths:
-            probabilities, duration_s = predict_recording(
-                detector, path, config, device
-            )
-            spans, scores = detect_events(
-                probabilities, step_s / 2, step_s, duration_s, config["detect"]
-            )
-            rows += [(path.stem, *span, score) for span, score in zip(spans, scores)]
+            rows += detect_windows(detector, path, config, device)[0]
+    windows = pd.DataFrame(rows, columns=COLUMNS_CUT)
     blank = SimpleNamespace(trial="", animal="", sex="", clock=None)
-    table = format_detections(rows, blank)
+    table = format_windows(windows, blank)
     if request.out:
-        request.out.parent.mkdir(parents=True, exist_ok=True)
-        table.to_parquet(request.out, index=False)
+        write_windows(table, request.out)
+    text = table.drop(columns="audio").to_json(orient="records", date_format="iso")
     return {
         "recordings": len(paths),
-        "count": len(table),
+        "windows": len(table),
+        "count": int(table["event"].str.len().sum()),
         "out": str(request.out) if request.out else None,
-        "detections": json.loads(table.to_json(orient="records", date_format="iso")),
+        "detections": json.loads(text),
+        "places": list_places(windows, table).to_dict("records"),
     }
 
 
@@ -380,19 +413,24 @@ def read_annotations(path_annotation: Path) -> pd.DataFrame:
     Read an annotation file and check its columns.
 
     Arguments:
-        path_annotation: Parquet file with the columns of the release.
+        path_annotation: Parquet file with the columns of a label-set file of
+            the release, one row per window.
 
     Returns:
-        Every row of the file. A missing file answers 404; a file without the
-        columns or without a window row, or with an id that is not a plain
-        file name, answers 422.
+        Every row of the file. A missing file answers 404. A file answers 422
+        when it lacks a column or has no row, when a row is not a window of
+        type window_burp or window_background or has no sound (a file in the
+        form of one row per eructation has such rows), when an id is not a
+        plain file name or is there twice, or when event is not a list of
+        [onset, offset].
 
     Example:
-        >>> read_annotations(Path("/data/SetRef.parquet"))[["id", "type"]].head(3)
-                      id          type
-        0  SetRef-000001   window_burp
-        1  SetRef-000002  burp_labeled
-        2  SetRef-000003   window_burp
+        >>> table = read_annotations(Path("/data/SetRef.parquet"))
+        >>> table[["id", "type", "event"]].head(3)
+                      id         type             event
+        0  SetRef-000001  window_burp  [[10.85, 12.86]]
+        1  SetRef-000002  window_burp   [[14.71, 15.3]]
+        2  SetRef-000003  window_burp  [[20.45, 22.85]]
     """
     check_path(path_annotation)
     if not path_annotation.is_file():
@@ -404,10 +442,19 @@ def read_annotations(path_annotation: Path) -> pd.DataFrame:
     missing = [name for name in COLUMNS_ANNOTATION if name not in table.columns]
     if missing:
         raise HTTPException(422, f"annotations lack the columns {missing}")
-    if not table["type"].isin(TYPES_WINDOW).any():
-        raise HTTPException(422, f"annotations hold no row of type {TYPES_WINDOW}")
+    if table.empty or not table["type"].isin(TYPES_WINDOW).all():
+        message = f"every row of annotations is a window: type is one of {TYPES_WINDOW}"
+        raise HTTPException(422, message)
+    if table["audio"].isna().any():
+        raise HTTPException(422, "every window of annotations has its sound in audio")
     if not table["id"].astype(str).str.fullmatch(PATTERN_ID).all():
         raise HTTPException(422, "an id holds letters, digits, '.', '_' and '-' only")
+    if table["id"].duplicated().any():
+        raise HTTPException(422, "an id names one window: no id is there twice")
+    try:
+        unpack_events(table[["id", "event"]])
+    except (TypeError, ValueError) as error:
+        raise HTTPException(422, f"annotations: {error}") from error
     return table
 
 
@@ -457,11 +504,50 @@ def check_path(path: Path | str) -> Path:
     return Path(path)
 
 
+def load_start(weights: str, config: dict, device: str) -> FrameDetector | None:
+    """
+    Load the weights that a training starts from.
+
+    Arguments:
+        weights: SSLAM, Model_SetAll or the path of a checkpoint of train.py
+            or of /train.
+        config: the settings (weights, train.drop_path).
+        device: torch device.
+
+    Returns:
+        None for SSLAM: train.train_model then starts from the pre-trained
+        SSLAM backbone and a new head. Else the detector of the weights,
+        backbone and head, found by find_weights and loaded by
+        inference.load_detector with train.drop_path; it is a detector of its
+        own, not the one that /eval and /detect keep in memory. A missing
+        file answers 404; weights that do not load answer 422.
+
+    Example:
+        >>> load_start("SSLAM", config, "cuda") is None
+        True
+        >>> load_start("runs/Set26/checkpoints/best.pt", config, "cuda").training
+        False
+    """
+    if weights == NAME_PRETRAINED:
+        return None
+    path_weights = find_weights(weights, config)
+    rate_drop_path = config["train"]["drop_path"]
+    try:
+        return load_detector(path_weights, config, device, rate_drop_path)
+    except Exception as error:
+        raise HTTPException(422, f"weights could not be loaded: {error}") from error
+
+
 def fit_detector(
-    table: pd.DataFrame, count: int, path_run: Path, config: dict, device: str
+    table: pd.DataFrame,
+    count: int,
+    path_run: Path,
+    config: dict,
+    device: str,
+    detector: FrameDetector | None = None,
 ) -> dict:
     """
-    Split the windows, fine-tune SSLAM, and score the best epoch on val and test.
+    Split the windows, fine-tune the detector, and score the best epoch on val and test.
 
     Arguments:
         table: the rows of read_annotations.
@@ -469,16 +555,18 @@ def fit_detector(
         path_run: folder that receives checkpoints/best.pt and cache/.
         config: the settings.
         device: torch device.
+        detector: the detector that the training starts from, from load_start;
+            None fine-tunes the pre-trained SSLAM.
 
     Returns:
         weights, epoch_best, epochs_run, windows, val and test.
 
     Example:
-        >>> table[["id", "animal", "type", "split"]].head(3)
-                     id animal          type  split
-        0  Set26-000001   240N   window_burp  train
-        1  Set26-000002   240N  burp_labeled  train
-        2  Set26-000003   240N   window_burp  train
+        >>> table[["id", "animal", "type", "event", "split"]].head(3)
+                     id animal         type             event  split
+        0  Set26-000001   240N  window_burp   [[9.45, 10.95]]  train
+        1  Set26-000002   240N  window_burp   [[9.89, 10.34]]  train
+        2  Set26-000003   240N  window_burp  [[11.37, 12.08]]  train
         >>> fit_detector(table, 6, Path("runs/Set26"), config, "cuda")["weights"]
         'runs/Set26/checkpoints/best.pt'
     """
@@ -503,7 +591,7 @@ def fit_detector(
     if shutil.disk_usage(PATH_SHARED).total < BYTES_SHARED_MIN:
         print(f"{PATH_SHARED} is small: the batches are made in the main process")
         config["train"]["workers"] = 0
-    record = train_model(data, FOLD_TEST, path_run, config, device)
+    record = train_model(data, FOLD_TEST, path_run, config, device, detector)
     detector = load_detector(Path(record["path_best"]), config, device)
     answer = {"weights": record["path_best"]}
     answer |= {name: record[name] for name in ["epoch_best", "epochs_run"]}
@@ -524,27 +612,28 @@ def build_release(table: pd.DataFrame, config: dict) -> Release:
         config: the settings (data.cache).
 
     Returns:
-        A Release whose rows and sounds come from the table; the label set of
-        a row is its trial. Its events are the eructations whose window is a
-        window row of the table.
+        A Release whose rows and sounds come from the table: every row is a
+        window, and its events are the eructations of the column event. The
+        label set of an eructation is the trial of its window.
 
     Example:
-        >>> table[["id", "type", "window", "event"]].head(3)
-                      id          type         window           event
-        0  SetRef-000001   window_burp  SetRef-000001    [0.0, 20.04]
-        1  SetRef-000002  burp_labeled  SetRef-000001  [10.85, 12.86]
-        2  SetRef-000003   window_burp  SetRef-000003    [0.0, 20.79]
-        >>> build_release(table, config).events[["id", "window", "start_s"]].head(3)
-                      id         window  start_s
-        0  SetRef-000002  SetRef-000001    10.85
-        1  SetRef-000004  SetRef-000003    14.71
-        2  SetRef-000006  SetRef-000005    20.45
+        >>> table[["id", "trial", "type", "event"]].head(3)
+                      id    trial         type             event
+        0  SetRef-000001  Trial24  window_burp  [[10.85, 12.86]]
+        1  SetRef-000002  Trial24  window_burp   [[14.71, 15.3]]
+        2  SetRef-000003  Trial24  window_burp  [[20.45, 22.85]]
+        >>> build_release(table, config).events[["id", "window", "start_s", "label_set"]].head(3)
+                         id         window  start_s label_set
+        0  SetRef-000001-01  SetRef-000001    10.85   Trial24
+        1  SetRef-000002-01  SetRef-000002    14.71   Trial24
+        2  SetRef-000003-01  SetRef-000003    20.45   Trial24
     """
-    columns = [name for name in [*COLUMNS_LABEL, "split"] if name in table.columns]
-    sounds = table.dropna(subset=["audio"])
+    names = [name for name in COLUMNS_LABEL if name != "audio"]
+    columns = [name for name in [*names, "split"] if name in table.columns]
     release = Release(config)
-    release.rows = unpack_events(table[columns].assign(file=table["trial"]))
-    release.sounds = dict(zip(sounds["id"], sounds["audio"]))
+    release.rows = table[columns].assign(file=table["trial"]).reset_index(drop=True)
+    release.twins = {}
+    release.sounds = dict(zip(table["id"], table["audio"]))
     return release
 
 
@@ -687,9 +776,9 @@ def score_windows(
     Example:
         >>> windows[["id", "trial", "kind_source", "duration_s"]].head(3)
                       id    trial kind_source  duration_s
-        0  SetRef-000001  Trial24        with       20.04
-        1  SetRef-000003  Trial24        with       20.79
-        2  SetRef-000005  Trial24        with       40.54
+        0  SetRef-000001  Trial24        with    20.04250
+        1  SetRef-000002  Trial24        with    20.79475
+        2  SetRef-000003  Trial24        with    40.53975
         >>> score_windows(detector, release, windows, config, "cuda")["events"]
         322
     """

@@ -2,21 +2,26 @@
 Figure 4: the labeled eructations by animal and time of day, and the detections per hour.
 
 Before running:
-    The release (Hub or --local-dir). A detection row of Infer24 and Infer26
-    names in window the sound file it was found in, a one-hour recording, and
-    its event is in s from the start of that file:
-       trial animal          time_realworld                  window  \
-    0  Trial24   c2K4 2024-05-10 14:55:14.400  t1-c2K4-r1-240510-1445
-    1  Trial24   c2K4 2024-05-10 14:57:09.600  t1-c2K4-r1-240510-1445
-    2  Trial24   c2K4 2024-05-10 15:06:47.360  t1-c2K4-r1-240510-1445
-                    event
-    0     [614.4, 615.04]
-    1     [729.6, 730.24]
-    2  [1307.36, 1307.84]
-    The one-hour recordings are not part of the release, so every recording
-    counts as figures.recording_hours long; --recordings takes a table of
-    exact lengths (window, duration_s), such as the one inference.py writes,
-    when you have one.
+    The release (Hub or --local-dir). A row of Infer24 and Infer26 is a window
+    cut around detections of Model_SetAll in a one-hour recording:
+    time_realworld is the clock time at the start of the window, and event
+    lists the onset and offset of each detection in s from that start:
+                   id    trial animal          time_realworld  \
+    6  Infer24-000007  Trial24   c2K4 2024-05-10 15:29:45.200
+    7  Infer24-000008  Trial24   c2K4 2024-05-10 15:34:12.560
+    8  Infer24-000009  Trial24   c2K4 2024-05-10 15:35:48.320
+                                event
+    6                 [[9.68, 10.32]]
+    7  [[8.88, 11.12], [26.16, 26.8]]
+    8                 [[9.76, 10.24]]
+    The script reads these files without their audio. The one-hour recordings
+    are not part of the release; Recordings lists each of them, so that the
+    time recorded at each clock hour is known (time_realworld is the clock
+    time at the start of the recording):
+                     id    trial animal     sex      time_realworld  duration_s
+    0  Recording-000001  Trial24   c2K4  Heifer 2024-05-10 14:45:00     3600.07
+    1  Recording-000002  Trial24   c2K4  Heifer 2024-05-10 15:45:00     3600.07
+    2  Recording-000003  Trial24   c2K4  Heifer 2024-05-10 16:45:00     3600.07
 
 Goal:
     Draw the composition of the labels and the daily pattern of detections.
@@ -39,7 +44,7 @@ import pandas as pd
 from matplotlib import colormaps
 from matplotlib.patches import Patch, Rectangle
 
-from dataloader import Release, load_config, locate_detections, read_file
+from dataloader import Release, load_config, read_file, unpack_events
 from figure_style import (
     COLORS_TRIAL,
     INK,
@@ -55,7 +60,9 @@ from figure_style import (
 HEIGHT = 265.0
 ROWS_HOURS = 9
 TRIALS = ["Trial24", "Trial26"]
-YEARS = {"Trial24": 2024, "Trial26": 2026}
+# what the script reads of an Infer file: everything that places a detection
+# on the clock, and not the audio, which takes gigabytes
+COLUMNS_DETECTION = ["id", "trial", "animal", "time_realworld", "event"]
 RECORDED_MIN_H = 1.0
 SECTIONS = ["06-10", "10-14", "14-18", "18-22", "22-02", "02-06"]
 HOUR_FIRST = 6
@@ -83,11 +90,6 @@ def parse_args() -> argparse.Namespace:
         help="release folder with data/<file>.parquet, instead of the Hub",
     )
     p.add_argument(
-        "--recordings", "-r", type=Path,
-        default=None,
-        help="table with window and duration_s; default figures.recording_hours",
-    )
-    p.add_argument(
         "--out", "-o", type=Path,
         default=None,
         help="output folder (default paths.out)",
@@ -109,7 +111,9 @@ def main() -> None:
         args.config, {"data.local_dir": args.local_dir, "paths.out": args.out}
     )
     counts = count_burps(Release(config).events)
-    table_hour = average_hours(config, args.recordings)
+    detections = read_detections(config)
+    recordings = read_file(config, config["data"]["recordings_file"])
+    table_hour = average_hours(detections, recordings)
     apply_style()
     figure = draw_figure(counts, table_hour)
     paths = save_figure(figure, Path(config["paths"]["out"]) / "figures" / "figure_4")
@@ -122,7 +126,8 @@ def count_burps(events: pd.DataFrame) -> dict:
 
     Arguments:
         events: release eructations with trial, animal and time_realworld
-            (clock time at the start of the eructation).
+            (clock time at the start of the eructation: Release.events gives
+            the clock time of its window plus its onset in the window).
 
     Returns:
         {trial: animals x sections counts}; the section of an eructation is
@@ -131,8 +136,8 @@ def count_burps(events: pd.DataFrame) -> dict:
     Example:
         >>> events[["trial", "animal", "time_realworld"]].head(3)
              trial animal          time_realworld
-        0  Trial24   c2K4 2024-05-11 14:46:40.840
-        1  Trial24   c2K4 2024-05-11 15:25:19.860
+        0  Trial24   c2K4 2024-05-11 14:46:40.850
+        1  Trial24   c2K4 2024-05-11 15:25:19.850
         2  Trial24   c2K4 2024-05-12 02:08:33.290
         >>> count_burps(events)["Trial26"].shape
         (12, 6)
@@ -148,51 +153,71 @@ def count_burps(events: pd.DataFrame) -> dict:
     return counts
 
 
-def average_hours(config: dict, path_recordings: Path | None) -> pd.DataFrame:
+def read_detections(config: dict) -> pd.DataFrame:
+    """
+    Read the detections of Model_SetAll from the Infer files, one row each.
+
+    Arguments:
+        config: the settings (data.infer_files).
+
+    Returns:
+        One row per detection, from dataloader.unpack_events: id, trial,
+        animal, time_realworld (the clock time of its onset: the clock time at
+        the start of its window plus its onset in the window), window, start_s
+        and end_s. The audio of the files is not read.
+
+    Example:
+        >>> read_detections(config).head(3)
+                          id    trial animal          time_realworld          window  start_s  end_s
+        0  Infer24-000001-01  Trial24   c2K4 2024-05-10 14:55:14.400  Infer24-000001     9.68  10.32
+        1  Infer24-000002-01  Trial24   c2K4 2024-05-10 14:57:09.600  Infer24-000002     9.68  10.32
+        2  Infer24-000003-01  Trial24   c2K4 2024-05-10 15:06:47.360  Infer24-000003     9.76  10.24
+    """
+    names = config["data"]["infer_files"]
+    parts = [read_file(config, name, COLUMNS_DETECTION) for name in names]
+    return unpack_events(pd.concat(parts, ignore_index=True))
+
+
+def average_hours(detections: pd.DataFrame, recordings: pd.DataFrame) -> pd.DataFrame:
     """
     Average the detections per hour of recording over the animals of each trial.
 
     Arguments:
-        config: the settings.
-        path_recordings: optional table of recording lengths: window, duration_s.
+        detections: one row per detection with trial, animal and
+            time_realworld (the clock time of its onset).
+        recordings: one row per recording, the rows of Recordings: trial,
+            animal, time_realworld (the clock time at its start) and
+            duration_s (its length).
 
     Returns:
-        One row per trial and clock hour: animals, mean_per_h, se_per_h. A
-        recording is a sound file that the detections name; it starts at the
-        clock time of a detection minus the seconds of that detection in the
-        file, and lasts figures.recording_hours or its length in the table. A
-        recording without detection is in no row and adds no time, and one
-        whose clock is not of the year of its trial is left out. The time of
-        each recording is cut at the clock hours; an animal counts at a clock
+        One row per trial and clock hour: animals, mean_per_h, sd_per_h and
+        se_per_h. The time of each recording is cut at the clock hours, a
+        recording without detection included; an animal counts at a clock
         hour when its recordings cover at least RECORDED_MIN_H hours of it,
         with its detections of that hour divided by those hours.
 
     Example:
-        >>> average_hours(config, None).head(3).round(2)
+        >>> detections[["trial", "animal", "time_realworld"]].head(3)
+             trial animal          time_realworld
+        0  Trial24   c2K4 2024-05-10 14:55:14.400
+        1  Trial24   c2K4 2024-05-10 14:57:09.600
+        2  Trial24   c2K4 2024-05-10 15:06:47.360
+        >>> recordings[["trial", "animal", "time_realworld", "duration_s"]].head(3)
+             trial animal      time_realworld  duration_s
+        0  Trial24   c2K4 2024-05-10 14:45:00     3600.07
+        1  Trial24   c2K4 2024-05-10 15:45:00     3600.07
+        2  Trial24   c2K4 2024-05-10 16:45:00     3600.07
+        >>> average_hours(detections, recordings).head(3).round(2)
              trial  hour  animals  mean_per_h  sd_per_h  se_per_h
-        0  Trial24     0       30       54.38     10.57      1.93
-        1  Trial24     1       30       46.44      9.98      1.82
-        2  Trial24     2       30       44.45     10.31      1.88
+        0  Trial24     0       30       54.61     10.36      1.89
+        1  Trial24     1       30       47.40      9.88      1.80
+        2  Trial24     2       30       45.03     10.37      1.89
     """
-    columns = ["trial", "animal", "time_realworld", "window", "event"]
-    names = config["data"]["infer_files"]
-    table = pd.concat([read_file(config, n, columns) for n in names], ignore_index=True)
-    table = table.join(locate_detections(table))
-    offsets = pd.to_timedelta(table["start_s"], unit="s")
-    table["time_start"] = table["time_realworld"] - offsets
-    recordings = table.groupby(["trial", "animal", "sound"])["time_start"].min()
-    recordings = recordings.dt.floor("s").reset_index()
-    recordings["duration_s"] = config["figures"]["recording_hours"] * 3600
-    if path_recordings:
-        lengths = pd.read_parquet(path_recordings).set_index("window")["duration_s"]
-        recordings["duration_s"] = recordings["sound"].map(lengths)
-    is_clock = recordings["time_start"].dt.year == recordings["trial"].map(YEARS)
-    recordings = recordings[is_clock]
-    table = table[table["sound"].isin(recordings["sound"])]
     keys = ["trial", "animal", "hour"]
     recorded = spread_hours(recordings).groupby(keys)["recorded_s"].sum()
-    detections = table.assign(hour=table["time_realworld"].dt.hour).groupby(keys).size()
-    rates = pd.DataFrame({"recorded_s": recorded, "detections": detections}).fillna(0)
+    hours = detections["time_realworld"].dt.hour
+    counts = detections.assign(hour=hours).groupby(keys).size()
+    rates = pd.DataFrame({"recorded_s": recorded, "detections": counts}).fillna(0)
     rates = rates.reset_index()
     rates["rate_per_h"] = rates["detections"] / (rates["recorded_s"] / 3600)
     kept = rates[rates["recorded_s"] / 3600 >= RECORDED_MIN_H]
@@ -208,18 +233,28 @@ def spread_hours(recordings: pd.DataFrame) -> pd.DataFrame:
     Cut each recording at the clock hours it crosses.
 
     Arguments:
-        recordings: trial, animal, time_start, duration_s.
+        recordings: trial, animal, time_realworld (the clock time at the
+            start of the recording) and duration_s.
 
     Returns:
-        One row per piece: trial, animal, hour, recorded_s.
+        One row per piece: trial, animal, hour, recorded_s. A recording
+        without a clock time gives no piece.
 
     Example:
-        >>> spread_hours(recordings)["recorded_s"].sum() > 0
-        True
+        >>> recordings[["trial", "animal", "time_realworld", "duration_s"]].head(3)
+             trial animal      time_realworld  duration_s
+        0  Trial24   c2K4 2024-05-10 14:45:00     3600.07
+        1  Trial24   c2K4 2024-05-10 15:45:00     3600.07
+        2  Trial24   c2K4 2024-05-10 16:45:00     3600.07
+        >>> spread_hours(recordings).head(3)
+             trial animal  hour  recorded_s
+        0  Trial24   c2K4    14      900.00
+        1  Trial24   c2K4    15     2700.07
+        2  Trial24   c2K4    15      900.00
     """
     rows = []
     for row in recordings.itertuples():
-        start = row.time_start
+        start = row.time_realworld
         end = start + pd.Timedelta(seconds=row.duration_s)
         while start < end:
             stop = min(start.floor("h") + pd.Timedelta(hours=1), end)
