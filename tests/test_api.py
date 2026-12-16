@@ -230,3 +230,38 @@ def test_eval_without_background_windows_gives_no_rate(
     answer = CLIENT.post("/eval", json={"annotations": str(path_annotation)}).json()
     assert answer["windows_without"] == 0
     assert answer["rate_false_positive"] is None
+
+
+def test_a_path_outside_the_data_folder_answers_403(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    With ERUCTATION_DATA set, a path to read or to write outside it is refused.
+    """
+    path_data = tmp_path / "data"
+    path_data.mkdir()
+    path_annotation = write_annotations(path_data / "set.parquet")
+    path_outside = write_annotations(tmp_path / "set.parquet")
+    sf.write(path_data / "rec.wav", make_sound(), RATE)
+    monkeypatch.setenv("ERUCTATION_DATA", str(path_data))
+    bodies = {
+        "/eval": {"annotations": str(path_outside)},
+        "/train": {"annotations": str(path_annotation), "out": str(tmp_path / "run")},
+        "/detect": {"audio": str(path_data / ".." / "set.parquet")},
+    }
+    for endpoint, body in bodies.items():
+        assert CLIENT.post(endpoint, json=body).status_code == 403
+    body = {"audio": str(path_data), "out": str(tmp_path / "rows.parquet")}
+    assert CLIENT.post("/detect", json=body).status_code == 403
+    assert not (tmp_path / "rows.parquet").exists()
+
+
+def test_an_id_that_is_not_a_file_name_answers_422(tmp_path: Path) -> None:
+    """
+    An id names the 16 kHz copy of its window, so an id with a folder is refused.
+    """
+    ids = ["../Set-000001", "Set-000002", "Set-000003"]
+    path_annotation = write_annotations(tmp_path / "set.parquet", id=ids)
+    answer = CLIENT.post("/eval", json={"annotations": str(path_annotation)})
+    assert answer.status_code == 422
+    assert "id" in answer.json()["detail"]

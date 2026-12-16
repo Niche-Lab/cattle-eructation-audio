@@ -23,6 +23,9 @@ Before running:
     Environment: ERUCTATION_WEIGHTS names a local file that stands for
     Model_SetAll in place of the download, ERUCTATION_CONFIG another settings
     file, ERUCTATION_DEVICE the torch device (default cuda when there is one).
+    ERUCTATION_DATA names the data folder: when it is set, a request path
+    outside that folder is refused; the Docker image sets it to /data. The API
+    has no login, so serve it to your own machine only.
 
 Goal:
     Four endpoints over the functions of train.py, evaluate.py and inference.py.
@@ -52,6 +55,7 @@ import argparse
 import io
 import json
 import os
+import re
 import shutil
 import threading
 import tomllib
@@ -99,6 +103,10 @@ PARTS_SCORED = ["val", "test"]
 KINDS_WINDOW = ["with", "without"]
 FOLDS_MIN = 3
 FOLDS_MAX = 8
+# the environment variable that names the data folder of the request paths
+NAME_ROOT = "ERUCTATION_DATA"
+# an id names the 16 kHz copy of its window, so it must be a plain file name
+PATTERN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 # loader processes pass their batches through shared memory; with the 64 MB that
 # Docker gives by default the training hangs, so it then runs without them
 PATH_SHARED = "/dev/shm"
@@ -237,7 +245,7 @@ def train_detector(request: TrainRequest) -> dict:
     config = load_settings()
     table = read_annotations(request.annotations)
     path_runs = request.annotations.parent / config["paths"]["runs"]
-    path_run = request.out or path_runs / request.annotations.stem
+    path_run = check_path(request.out or path_runs / request.annotations.stem)
     count = request.k or config["folds"]["count"]
     with LOCK_MODEL:
         return fit_detector(table, count, path_run, config, pick_device())
@@ -287,6 +295,8 @@ def detect_eructations(request: DetectRequest) -> dict:
     """
     config = set_threshold(load_settings(), request.conf)
     paths = find_recordings(request.audio)
+    if request.out:
+        check_path(request.out)
     device, step_s = pick_device(), config["sslam"]["step_s"]
     rows = []
     with LOCK_MODEL:
@@ -374,7 +384,8 @@ def read_annotations(path_annotation: Path) -> pd.DataFrame:
 
     Returns:
         Every row of the file. A missing file answers 404; a file without the
-        columns or without a window row answers 422.
+        columns or without a window row, or with an id that is not a plain
+        file name, answers 422.
 
     Example:
         >>> read_annotations(Path("/data/SetRef.parquet"))[["id", "type"]].head(3)
@@ -383,6 +394,7 @@ def read_annotations(path_annotation: Path) -> pd.DataFrame:
         1  SetRef-000002  burp_labeled
         2  SetRef-000003   window_burp
     """
+    check_path(path_annotation)
     if not path_annotation.is_file():
         raise HTTPException(404, f"annotations not found: {path_annotation}")
     try:
@@ -394,6 +406,8 @@ def read_annotations(path_annotation: Path) -> pd.DataFrame:
         raise HTTPException(422, f"annotations lack the columns {missing}")
     if not table["type"].isin(TYPES_WINDOW).any():
         raise HTTPException(422, f"annotations hold no row of type {TYPES_WINDOW}")
+    if not table["id"].astype(str).str.fullmatch(PATTERN_ID).all():
+        raise HTTPException(422, "an id holds letters, digits, '.', '_' and '-' only")
     return table
 
 
@@ -412,12 +426,35 @@ def find_recordings(path_audio: Path) -> list:
         >>> find_recordings(Path("/data/recordings"))[:1]
         [PosixPath('/data/recordings/rec.wav')]
     """
+    check_path(path_audio)
     if not path_audio.exists():
         raise HTTPException(404, f"audio not found: {path_audio}")
     paths = list_recordings(path_audio)
     if not all(path.suffix.lower() in SUFFIXES_AUDIO for path in paths) or not paths:
         raise HTTPException(422, f"audio holds no WAV or FLAC file: {path_audio}")
     return paths
+
+
+def check_path(path: Path | str) -> Path:
+    """
+    Refuse a request path that lies outside the data folder.
+
+    Arguments:
+        path: a path of a request, to read or to write.
+
+    Returns:
+        The path. When ERUCTATION_DATA names the data folder, a path that
+        resolves outside that folder answers 403; without the variable every
+        path passes.
+
+    Example:
+        >>> check_path(Path("/data/SetRef.parquet"))
+        PosixPath('/data/SetRef.parquet')
+    """
+    root = os.environ.get(NAME_ROOT)
+    if root and not Path(path).resolve().is_relative_to(Path(root).resolve()):
+        raise HTTPException(403, f"a path of a request must lie in {root}")
+    return Path(path)
 
 
 def fit_detector(
@@ -597,6 +634,8 @@ def find_weights(weights: str, config: dict) -> Path:
         return Path(path_hub)
     if weights == NAME_WEIGHTS:
         weights = os.environ["ERUCTATION_WEIGHTS"]
+    else:
+        check_path(weights)
     if not Path(weights).is_file():
         raise HTTPException(404, f"weights not found: {weights}")
     return Path(weights)

@@ -7,9 +7,11 @@ LABEL org.opencontainers.image.source="https://github.com/Niche-Lab/cattle-eruct
       org.opencontainers.image.description="API of the eructation detector for cattle halter recordings" \
       org.opencontainers.image.licenses="MIT"
 
+# ERUCTATION_DATA: the API refuses a request path outside the mounted data folder
 ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
-    HF_HOME=/root/.cache/huggingface
+    HF_HOME=/root/.cache/huggingface \
+    ERUCTATION_DATA=/data
 
 WORKDIR /app
 

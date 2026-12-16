@@ -128,12 +128,14 @@ The image holds the code and its pinned dependencies; it holds no weights and no
 
 ```bash
 docker pull ghcr.io/niche-lab/cattle-eructation-audio:0.1.0
-docker run --gpus all --shm-size=2g -p 8000:8000 -v $PWD/data:/data ghcr.io/niche-lab/cattle-eructation-audio:0.1.0
+docker run --gpus all --shm-size=2g -p 127.0.0.1:8000:8000 -v $PWD/data:/data ghcr.io/niche-lab/cattle-eructation-audio:0.1.0
 ```
 
 `docker build -t ghcr.io/niche-lab/cattle-eructation-audio:0.1.0 .` builds the image from this repository instead of pulling it.
 If Docker refuses `--gpus all`, replace it with `--runtime=nvidia -e NVIDIA_VISIBLE_DEVICES=all`.
 Every path in a request is a path inside the container, here under `/data`.
+The image refuses a request path outside `/data`; the environment variable `ERUCTATION_DATA` names that folder.
+The API has no login, so `-p 127.0.0.1:8000:8000` serves it to your own machine only.
 Without `--gpus all` the API runs on the CPU.
 Without `--shm-size=2g`, train makes its batches in the main process, which takes longer.
 The first call that loads a detector downloads the SSLAM backbone.
